@@ -1,0 +1,28 @@
+body {
+    font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+    background: #121212;
+    color: #ffffff;
+    display: flex;
+    justify-content: center;
+    padding-top: 60px;
+}
+.card {
+    background: #1e1e1e;
+    padding: 24px;
+    border-radius: 12px;
+    width: 320px;
+}
+input, button {
+    width: 100%;
+    padding: 10px;
+    margin-top: 10px;
+    box-sizing: border-box;
+    border-radius: 6px;
+    border: none;
+}
+button {
+    background: #0a84ff;
+    color: white;
+    font-weight: bold;
+    cursor: pointer;
+}
