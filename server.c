@@ -39,6 +39,18 @@
 #define PORT 8000 // Traffic sent to ':8000' goes here.
 #define BUFFER_SIZE 4096 // Sets a 4 KB limit for any single incoming request.
 
+// WEB FILE SEND HELPER
+void send_asset(socket_t client, const char *mime_type, const unsigned char *data, unsigned int len) {
+	char header[256]; // Reserve a small text buffer just for the HTTP delivery label.
+	int h_len = snprintf(header, sizeof(header),
+		"HTTP/1.1 200 OK\r\n" // Status 200: 'Success, here is the file'.
+		"Content-Type: %s\r\n" // Tell the browser what kind of file is being sent (HTML, CSS, or JS).
+		"Content-Length: %u\r\n\r\n", // Tell the browser the exact byte size of the file.
+		mime_type, len);
+	WRITE_SOCKET(client, header, h_len); // Send the HTTP delivery label first.
+	WRITE_SOCKET(client, (const char *)data, len); // Send the raw file bytes immediately after.
+}
+
 // PROGRAM
 int main() {
 
@@ -121,39 +133,18 @@ int main() {
 			memset(response, 0, sizeof(response)); // Wipes the outgoing buffer clean.
 
 			// SERVE MAIN WEBPAGE
-			if (strncmp(buffer, "GET / ", 6) == 0) { // Check if a browser is asking for 'the main landing page'.
-				char header[256]; // Reserve a small text buffer just for the HTTP label.
-				snprintf(header, sizeof(header),
-					"HTTP/1.1 200 OK\r\n" // Status 200: 'Success, here is the page'.
-					"Content-Type: text/html\r\n" // Tell the browser to draw this data as an HTML webpage.
-					"Content-Length: %u\r\n\r\n", // Tell the browser the exact byte size of the HTML file.
-					web_html_len);
-				WRITE_SOCKET(client_fd, header, (int)strlen(header)); // Send the HTTP label first.
-				WRITE_SOCKET(client_fd, (const char *)web_html, web_html_len); // Send the HTML bytes immediately after.
+			if (strncmp(buffer, "GET / ", 6) == 0) { // Check if a browser is asking for the main landing page.
+				send_asset(client_fd, "text/html", web_html, web_html_len);
 			}
 
 			// SERVE STYLING
 			else if (strncmp(buffer, "GET /web.css ", 13) == 0) { // Check if the browser is asking for 'web.css'.
-				char header[256]; // Reserve a small text buffer for the HTTP label.
-				snprintf(header, sizeof(header),
-					"HTTP/1.1 200 OK\r\n" // Status 200: 'Success'.
-					"Content-Type: text/css\r\n" // Tell the browser this file contains CSS styling rules.
-					"Content-Length: %u\r\n\r\n", // Exact byte size of the CSS file.
-					web_css_len);
-				WRITE_SOCKET(client_fd, header, (int)strlen(header)); // Send the HTTP label.
-				WRITE_SOCKET(client_fd, (const char *)web_css, web_css_len); // Send the CSS bytes.
+				send_asset(client_fd, "text/css", web_css, web_css_len);
 			}
 
 			// SERVE LOGIC
 			else if (strncmp(buffer, "GET /web.js ", 12) == 0) { // Check if the browser is asking for 'web.js'.
-				char header[256]; // Reserve a small text buffer for the HTTP label.
-				snprintf(header, sizeof(header),
-					"HTTP/1.1 200 OK\r\n" // Status 200: 'Success'.
-					"Content-Type: application/javascript\r\n" // Tell the browser to run this file as JavaScript.
-					"Content-Length: %u\r\n\r\n", // Exact byte size of the JS file.
-					web_js_len);
-				WRITE_SOCKET(client_fd, header, (int)strlen(header)); // Send the HTTP label.
-				WRITE_SOCKET(client_fd, (const char *)web_js, web_js_len); // Send the JavaScript bytes.
+				send_asset(client_fd, "application/javascript", web_js, web_js_len);
 			}
 
 			// BROWSER PERMISSION CHECK
