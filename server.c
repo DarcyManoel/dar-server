@@ -75,6 +75,9 @@ int main() {
 	server_fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (server_fd == INVALID_SOCK) {
 		perror("Failed to create socket");
+		#ifdef _WIN32
+			WSACleanup(); // Turns Windows's networking engine back off cleanly on error.
+		#endif
 		return 1;
 	}
 	setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt)); // Allows the server to restart immediately after recompiling.
@@ -88,6 +91,9 @@ int main() {
 	if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
 		perror("Failed to claim port 8000");
 		CLOSE_SOCKET(server_fd);
+		#ifdef _WIN32
+			WSACleanup(); // Turns Windows's networking engine back off cleanly on error.
+		#endif
 		return 1; // If another program is already using port 8000, bind() fails.
 	}
 	listen(server_fd, 5); // Switches the socket into 'waiting for visitors' mode with a queue of 5.
@@ -99,7 +105,6 @@ int main() {
 	while (1) {
 		client_fd = accept(server_fd, (struct sockaddr *)&address, &addrlen); // Pause until a device connects.
 		if (client_fd == INVALID_SOCK) continue; // If the connection dropped instantly, skip and wait again.
-		memset(buffer, 0, BUFFER_SIZE); // Wipe all 4,096 slots of the buffer with zeros.
 
 		// READ FULL INCOMING REQUEST (HANDLES SPLIT TCP PACKETS FROM PROXIES)
 		int total_read = 0; // Tracks total bytes received so far.
@@ -176,10 +181,5 @@ int main() {
 		}
 		CLOSE_SOCKET(client_fd); // Stop the connection with this specific visitor to continue the loop for listening for connections.
 	}
-	// SHUTDOWN CLEANUP
-	CLOSE_SOCKET(server_fd);
-	#ifdef _WIN32
-		WSACleanup(); // Turns Windows's networking engine back off cleanly.
-	#endif
 	return 0; // Report to the operating system that this program is finished with zero errors.
 }
