@@ -168,12 +168,7 @@ int main() {
 
 			// INCOMING DATA MESSAGE
 			else if (strncmp(buffer, "POST ", 5) == 0) { // Check if a device is sending a message payload.
-				char *message = strstr(buffer, "\r\n\r\n"); // Locate the blank line separating headers from the message body.
-				if (message != NULL) {
-					message += 4; // Skip past the 4 blank-line characters (\r\n\r\n) to reach the actual text.
-				} else {
-					message = "(empty)"; // Fallback label if no body text was attached.
-				}
+				char *message = (body_start != NULL) ? body_start : "(empty)"; // Point to the message body after headers, or use a fallback label if empty.
 				printf("[IN]  %s\n", message); // Print the incoming message to the server's terminal window.
 				fflush(stdout); // Force the terminal to print immediately instead of waiting in memory.
 
@@ -184,9 +179,9 @@ int main() {
 					"Content-Type: text/plain\r\n" // Tell the browser the message is plain text, not HTML.
 					"Content-Length: %zu\r\n\r\n%s", // Exact byte length so the browser knows when to stop reading.
 					strlen(reply), reply);
+				WRITE_SOCKET(client_fd, response, (int)strlen(response)); // Push the finished response back across the network.
 				printf("[OUT] %s\n\n", reply);
 			}
-			WRITE_SOCKET(client_fd, response, (int)strlen(response)); // Push the finished response back across the network.
 		}
 		CLOSE_SOCKET(client_fd); // Stop the connection with this specific visitor to continue the loop for listening for connections.
 	}
