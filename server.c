@@ -1,7 +1,8 @@
 // STANDARD C LIBRARIES
-#include <stdio.h>  // Standard I/O functions.
+#include <stdio.h> // Standard I/O functions.
 #include <stdlib.h> // General utilities.
 #include <string.h> // String manipulation.
+#include <time.h> // Time functions for seeding random token generation.
 
 // FILES FOR WEB ACCESS
 #include "web_html.h"
@@ -51,6 +52,33 @@ void send_asset(socket_t client, const char *mime_type, const unsigned char *dat
 	WRITE_SOCKET(client, (const char *)data, len); // Send the raw file bytes immediately after.
 }
 
+// TOKEN GENERATION HELPER
+void load_or_create_token(char *token_out, size_t max_len) {
+	const char *filename = "admin_token.txt";
+	FILE *file = fopen(filename, "r"); // Try opening an existing token file.
+	if (file != NULL) { // Read the existing token if the file was found.
+		if (fgets(token_out, (int)max_len, file) != NULL) {
+			token_out[strcspn(token_out, "\r\n")] = '\0'; // Strip any trailing newline characters.
+		}
+		fclose(file);
+	} else {
+		const char charset[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+		int token_len = (max_len > 17) ? 16 : (int)max_len - 1; // Ensure the token always fits safely inside the buffer.
+		srand((unsigned int)time(NULL)); // Seed the random generator with the current clock time.
+		for (int i = 0; i < token_len; i++) {
+			token_out[i] = charset[rand() % (sizeof(charset) - 1)];
+		}
+		token_out[token_len] = '\0'; // Cap the end of the token string.
+
+		// Save the newly generated token to disk so it persists across restarts.
+		file = fopen(filename, "w");
+		if (file != NULL) {
+			fprintf(file, "%s\n", token_out);
+			fclose(file);
+		}
+	}
+}
+
 // PROGRAM
 int main() {
 
@@ -96,8 +124,14 @@ int main() {
 		#endif
 		return 1; // If another program is already using port 8000, bind() fails.
 	}
+
+	// LOAD OR GENERATE PERSISTENT ADMIN TOKEN
+	char admin_token[32] = {0}; // Reserves memory to hold the active admin token.
+	load_or_create_token(admin_token, sizeof(admin_token)); // Reads 'admin_token.txt' or creates it if missing.
+
 	listen(server_fd, 5); // Switches the socket into 'waiting for visitors' mode with a queue of 5.
 	printf("=== SERVER ONLINE (Port %d) ===\n", PORT);
+	printf("=== ADMIN TOKEN: %s ===\n", admin_token);
 	printf("Waiting for incoming connections...\n\n");
 	fflush(stdout);
 
@@ -164,19 +198,31 @@ int main() {
 
 			// INCOMING DATA MESSAGE
 			else if (strncmp(buffer, "POST ", 5) == 0) { // Check if a device is sending a message payload.
-				char *message = (body_start != NULL) ? body_start : "(empty)"; // Point to the message body after headers, or use a fallback label if empty.
-				printf("[IN]  %s\n", message); // Print the incoming message to the server's terminal window.
-				fflush(stdout); // Force the terminal to print immediately instead of waiting in memory.
 
-				const char *reply = "Received by server."; // Plain-text confirmation message to send back.
-				snprintf(response, sizeof(response),
-					"HTTP/1.1 200 OK\r\n" // Status 200: 'Success'.
+				// ADMIN VERIFICATION
+				char expected[64];
+				snprintf(expected, sizeof(expected), "\r\nx-admin-token: %s\r\n", admin_token); // Match exact header line and case-sensitive token.
+
+				const char *status = "401 Unauthorized"; // Default HTTP status when token verification fails.
+				const char *reply = "Unauthorized: Invalid or missing token."; // Default reply text when rejected.
+				if (strstr(buffer, expected) != NULL) { // Verify the incoming request carries the matching admin token.
+					char *message = (body_start != NULL) ? body_start : "(empty)"; // Point to the message body after headers.
+					printf("[IN]  %s\n", message); // Print the incoming message to the server's terminal window.
+					status = "200 OK"; // Set HTTP status to approved.
+					reply = "Received by server."; // Set confirmation text for valid requests.
+					printf("[OUT] %s\n\n", reply); // Log the outgoing confirmation.
+				} else {
+					printf("[BLOCKED] Unauthorized POST attempt.\n\n"); // Log rejected attempts in the server console.
+				}
+				fflush(stdout); // Force terminal output to print immediately.
+
+				int r_len = snprintf(response, sizeof(response),
+					"HTTP/1.1 %s\r\n" // Insert either '200 OK' or '401 Unauthorized'.
 					"Access-Control-Allow-Origin: *\r\n" // Allow the browser to read this reply.
-					"Content-Type: text/plain\r\n" // Tell the browser the message is plain text, not HTML.
-					"Content-Length: %zu\r\n\r\n%s", // Exact byte length so the browser knows when to stop reading.
-					strlen(reply), reply);
-				WRITE_SOCKET(client_fd, response, (int)strlen(response)); // Push the finished response back across the network.
-				printf("[OUT] %s\n\n", reply);
+					"Content-Type: text/plain\r\n" // Tell the browser the reply is plain text.
+					"Content-Length: %zu\r\n\r\n%s", // Exact byte length followed by the reply text.
+					status, strlen(reply), reply);
+				WRITE_SOCKET(client_fd, response, r_len); // Send the formatted HTTP reply once.
 			}
 		}
 		CLOSE_SOCKET(client_fd); // Stop the connection with this specific visitor to continue the loop for listening for connections.
