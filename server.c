@@ -10,30 +10,29 @@
 #include "web_js.h"
 
 // PLATFORM-SPECIFIC NETWORKING
-#ifdef _WIN32
-
-	// WINDOWS (WINSOCK)
-	#include <winsock2.h> // Windows's built-in networking code.
-	#include <ws2tcpip.h> // Extra Windows internet definitions.
+#ifdef _WIN32 // WINDOWS (WINSOCK)
+	#include <winsock2.h> // Networking code.
+	#include <ws2tcpip.h> // Internet definitions.
+	#include <direct.h> // Creating folders.
 	#pragma comment(lib, "ws2_32.lib") // Tells the Windows compiler to attach its network engine.
 	typedef SOCKET socket_t; // Creates a custom nickname 'socket_t' for Windows's connection ID.
-	#define INVALID_SOCK INVALID_SOCKET // Nickname for the error value Windows gives when a connection fails.
-	#define CLOSE_SOCKET closesocket // Nickname for Windows's 'stop' command.
-	#define READ_SOCKET(s, b, l) recv(s, b, l, 0) // Nickname for Windows's 'receive data' command.
-	#define WRITE_SOCKET(s, b, l) send(s, b, l, 0) // Nickname for Windows's 'send data' command.
-
-#else
-
-	// POSIX / UNIX (MACOS, LINUX)
-	#include <unistd.h> // Gives macOS basic system commands.
-	#include <sys/socket.h> // Gives macOS network connection commands.
-	#include <netinet/in.h> // Gives macOS internet address structures.
+	#define INVALID_SOCK INVALID_SOCKET
+	#define CLOSE_SOCKET closesocket
+	#define READ_SOCKET(s, b, l) recv(s, b, l, 0)
+	#define WRITE_SOCKET(s, b, l) send(s, b, l, 0)
+	#define MAKE_DIR(d) _mkdir(d)
+#else // POSIX / UNIX (MACOS, LINUX)
+	#include <unistd.h> // Basic system commands.
+	#include <libgen.h> // Find the executable's folder.
+	#include <sys/stat.h> // Creating folders.
+	#include <sys/socket.h> // Network connection commands.
+	#include <netinet/in.h> // Internet address structures.
 	typedef int socket_t; // A network connection ID is just an integer.
-	#define INVALID_SOCK -1 // On macOS, -1 means a network connection failed to open.
-	#define CLOSE_SOCKET close // Nickname for macOS's 'stop' command.
-	#define READ_SOCKET(s, b, l) read(s, b, l) // Nickname for macOS's 'receive data' command.
-	#define WRITE_SOCKET(s, b, l) write(s, b, l) // Nickname for macOS's 'send data' command.
-
+	#define INVALID_SOCK -1
+	#define CLOSE_SOCKET close
+	#define READ_SOCKET(s, b, l) read(s, b, l)
+	#define WRITE_SOCKET(s, b, l) write(s, b, l)
+	#define MAKE_DIR(d) mkdir(d, 0755) // Create folder command.
 #endif
 
 // FIXED SETTINGS
@@ -54,7 +53,7 @@ void send_asset(socket_t client, const char *mime_type, const unsigned char *dat
 
 // TOKEN GENERATION HELPER
 void load_or_create_token(char *token_out, size_t max_len) {
-	const char *filename = "admin_token.txt";
+	const char *filename = "data/admin_token.txt";
 	FILE *file = fopen(filename, "r"); // Try opening an existing token file.
 	if (file != NULL) { // Read the existing token if the file was found.
 		if (fgets(token_out, (int)max_len, file) != NULL) {
@@ -80,7 +79,16 @@ void load_or_create_token(char *token_out, size_t max_len) {
 }
 
 // PROGRAM
-int main() {
+int main(int argc, char *argv[]) {
+
+	// LOCK WORKING DIRECTORY TO THE EXECUTABLE'S OWN FOLDER
+	#ifndef _WIN32
+		char exe_path[1024];
+		snprintf(exe_path, sizeof(exe_path), "%s", argv[0]); // Copy the program's full file path.
+		chdir(dirname(exe_path)); // Switch working directory to the folder containing this executable.
+	#endif
+
+	MAKE_DIR("data"); // Create a 'data' subfolder inside the program's folder if it does not exist yet.
 
 	// TURN ON NETWORKING ON WINDOWS (WINSOCK)
 	#ifdef _WIN32
