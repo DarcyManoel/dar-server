@@ -16,3 +16,90 @@ document.getElementById('sendBtn').addEventListener('click', async () => {
 	status.textContent = reply;
 	if (response.ok) input.value = '';
 });
+
+let chatLog = document.getElementById(`chatLog`)
+let nameInput = document.getElementById(`nameInput`)
+let chatInput = document.getElementById(`chatInput`)
+let statusLine = document.getElementById(`status`)
+
+nameInput.value = localStorage.getItem(`chatName`) || `` // Pre-fill the saved display name so you don't retype it next time.
+
+let loadMessages = async () => {
+	let response = await fetch(`/messages`)
+	let historyText = await response.text()
+
+	let wasAtBottom = chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 20 // Only jump to the newest message if the reader was already at the bottom, so polling never pulls them away from older messages.
+
+	chatLog.replaceChildren() // Clear the old rows before redrawing the whole history.
+
+	for (let line of historyText.split(/\r?\n/)) {
+		if (line === ``) continue
+
+		let [messageId, timestampSeconds, authorName, ...textParts] = line.split(`\t`)
+
+		let messageRow = document.createElement(`div`)
+		messageRow.className = `chatMessage`
+		messageRow.title = new Date(Number(timestampSeconds) * 1000).toLocaleString() // Hovering a message shows when it was sent.
+
+		let nameLabel = document.createElement(`strong`)
+		nameLabel.textContent = `${authorName}: ` // textContent (never innerHTML) so posted text can never run as code.
+
+		let textLabel = document.createElement(`span`)
+		textLabel.textContent = textParts.join(`\t`)
+
+		messageRow.append(nameLabel, textLabel)
+
+		if (tokenInput.value !== ``) { // Only show delete buttons when a token is typed in. The server still checks the token, this just hides buttons that could not work.
+			let deleteButton = document.createElement(`button`)
+			deleteButton.className = `deleteButton`
+			deleteButton.textContent = `\u00d7`
+			deleteButton.addEventListener(`click`, () => deleteMessage(messageId))
+			messageRow.append(deleteButton)
+		}
+
+		chatLog.append(messageRow)
+	}
+
+	if (wasAtBottom) chatLog.scrollTop = chatLog.scrollHeight
+}
+
+let sendMessage = async () => {
+	let nameText = nameInput.value.trim()
+	let messageText = chatInput.value.trim()
+
+	if (messageText === ``) return
+
+	localStorage.setItem(`chatName`, nameText)
+
+	let response = await fetch(`/send`, {
+		method: `POST`,
+		body: `${nameText}\n${messageText}` // The server splits this at the first line break into name and message.
+	})
+
+	if (response.ok) {
+		chatInput.value = ``
+		loadMessages() // Show the new message straight away instead of waiting for the next poll.
+	}
+}
+
+let deleteMessage = async (messageId) => {
+	let response = await fetch(`/delete`, {
+		method: `POST`,
+		headers: {
+			[`x-admin-token`]: tokenInput.value
+		},
+		body: messageId
+	})
+
+	statusLine.textContent = await response.text() // Show 'Deleted.' or the reason it failed.
+	loadMessages()
+}
+
+document.getElementById(`chatSendBtn`).addEventListener(`click`, sendMessage)
+
+chatInput.addEventListener(`keydown`, (event) => {
+	if (event.key === `Enter`) sendMessage() // Enter sends, like a normal chat box.
+})
+
+loadMessages()
+setInterval(loadMessages, 3000) // Re-fetch the history every 3 seconds so other people's messages appear.

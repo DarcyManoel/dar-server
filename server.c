@@ -38,6 +38,10 @@
 // FIXED SETTINGS
 #define PORT 8000 // Traffic sent to ':8000' goes here.
 #define BUFFER_SIZE 4096 // Sets a 4 KB limit for any single incoming request.
+#define CHAT_FILE "data/chat.txt" // Where every chat message is stored, one per line.
+#define CHAT_TEMP_FILE "data/chat.tmp" // Scratch file used while deleting a message.
+#define MAX_NAME_LEN 24 // Longest display name in bytes (including the end marker).
+#define MAX_TEXT_LEN 500 // Longest chat message in bytes (including the end marker).
 
 // WEB FILE SEND HELPER
 void send_asset(socket_t client, const char *mime_type, const unsigned char *data, unsigned int len) {
@@ -75,6 +79,104 @@ void load_or_create_token(char *token_out, size_t max_len) {
 			fprintf(file, "%s\n", token_out);
 			fclose(file);
 		}
+	}
+}
+
+// PLAIN TEXT REPLY HELPER
+void send_reply(socket_t client, const char *status, const char *reply) {
+	char response[512]; // Small buffer, replies here are only short sentences.
+	int r_len = snprintf(response, sizeof(response),
+		"HTTP/1.1 %s\r\n" // Insert a status such as '200 OK' or '401 Unauthorized'.
+		"Access-Control-Allow-Origin: *\r\n" // Allow the browser to read this reply.
+		"Content-Type: text/plain\r\n" // Tell the browser the reply is plain text.
+		"Content-Length: %zu\r\n\r\n%s", // Exact byte length followed by the reply text.
+		status, strlen(reply), reply);
+	WRITE_SOCKET(client, response, r_len); // Send the formatted HTTP reply once.
+}
+
+// CHAT TEXT CLEANING HELPER
+void clean_field(char *dest, const char *src, size_t max_len) {
+	size_t i = 0; // Position in both strings.
+	while (src[i] != '\0' && i < max_len - 1) { // Stop at the end of the text or when the destination is full.
+		char c = src[i];
+		if (c == '\t' || c == '\r' || c == '\n') c = ' '; // Tabs and line breaks are the file's separators, so they can never be stored.
+		dest[i] = c;
+		i++;
+	}
+	dest[i] = '\0'; // Cap the end of the cleaned string.
+}
+
+// NEXT MESSAGE ID HELPER
+int get_next_chat_id(void) {
+	int highest_id = 0; // Tracks the largest id seen so far.
+	FILE *file = fopen(CHAT_FILE, "r"); // Open the chat history for reading.
+	if (file == NULL) return 1; // No file yet means this is the very first message.
+	char line[1024]; // Holds one stored message line at a time.
+	while (fgets(line, sizeof(line), file) != NULL) {
+		int id = atoi(line); // atoi stops at the first tab, so this reads just the id at the start of the line.
+		if (id > highest_id) highest_id = id;
+	}
+	fclose(file);
+	return highest_id + 1; // Using highest + 1 (not a line count) keeps ids unique even after deletions.
+}
+
+// ADD MESSAGE HELPER
+void append_chat_message(const char *name, const char *text) {
+	FILE *file = fopen(CHAT_FILE, "a"); // 'a' adds to the end and creates the file if missing.
+	if (file == NULL) return;
+	fprintf(file, "%d\t%ld\t%s\t%s\n", get_next_chat_id(), (long)time(NULL), name, text); // id, unix time, name, text.
+	fclose(file);
+}
+
+// REMOVE MESSAGE HELPER
+int delete_chat_message(int target_id) {
+	FILE *source = fopen(CHAT_FILE, "r"); // The current history.
+	if (source == NULL) return 0;
+	FILE *temp = fopen(CHAT_TEMP_FILE, "w"); // A new history that will leave out the deleted line.
+	if (temp == NULL) {
+		fclose(source);
+		return 0;
+	}
+	int found = 0; // Becomes 1 if the target id was seen.
+	char line[1024];
+	while (fgets(line, sizeof(line), source) != NULL) {
+		if (atoi(line) == target_id) { // This is the line to remove, so skip copying it.
+			found = 1;
+			continue;
+		}
+		fputs(line, temp); // Copy every other line unchanged.
+	}
+	fclose(source);
+	fclose(temp);
+	remove(CHAT_FILE); // Windows will not rename over an existing file, so delete the old one first.
+	rename(CHAT_TEMP_FILE, CHAT_FILE); // The scratch file becomes the real history.
+	return found;
+}
+
+// CHAT HISTORY SEND HELPER
+void send_chat_file(socket_t client) {
+	FILE *file = fopen(CHAT_FILE, "rb"); // Binary mode so the byte count matches what is sent.
+	long file_len = 0; // Stays 0 if there are no messages yet.
+	if (file != NULL) {
+		fseek(file, 0, SEEK_END); // Jump to the end to measure the file.
+		file_len = ftell(file);
+		rewind(file); // Jump back to the start to read it.
+	}
+	char header[256];
+	int h_len = snprintf(header, sizeof(header),
+		"HTTP/1.1 200 OK\r\n"
+		"Content-Type: text/plain; charset=utf-8\r\n" // Names with accents or emoji need UTF-8 declared.
+		"Cache-Control: no-store\r\n" // Stops the browser showing an old copy while polling.
+		"Content-Length: %ld\r\n\r\n", // Tell the browser the exact byte size of the history.
+		file_len);
+	WRITE_SOCKET(client, header, h_len); // Send the HTTP delivery label first.
+	if (file != NULL) {
+		char chunk[1024]; // The file is sent in pieces because the history can outgrow any fixed buffer.
+		size_t n;
+		while ((n = fread(chunk, 1, sizeof(chunk), file)) > 0) {
+			WRITE_SOCKET(client, chunk, (int)n);
+		}
+		fclose(file);
 	}
 }
 
@@ -192,6 +294,53 @@ int main(int argc, char *argv[]) {
 			// SERVE LOGIC
 			else if (strncmp(buffer, "GET /web.js ", 12) == 0) { // Check if the browser is asking for 'web.js'.
 				send_asset(client_fd, "application/javascript", web_js, web_js_len);
+			}
+
+			// SERVE CHAT HISTORY
+			else if (strncmp(buffer, "GET /messages ", 14) == 0) { // Check if the browser is asking for the chat history.
+				send_chat_file(client_fd);
+			}
+
+			// RECEIVE A CHAT MESSAGE (PUBLIC)
+			else if (strncmp(buffer, "POST /send ", 11) == 0) { // Check if a visitor is posting a chat message.
+				const char *status = "400 Bad Request"; // Default HTTP status when the message is unusable.
+				const char *reply = "Message was empty."; // Default reply text when rejected.
+				if (body_start != NULL) {
+					char *split = strchr(body_start, '\n'); // The body is 'name', a line break, then the message.
+					if (split != NULL) {
+						*split = '\0'; // Cut the body in two so 'body_start' is the name and 'split + 1' is the message.
+						char name[MAX_NAME_LEN];
+						char text[MAX_TEXT_LEN];
+						clean_field(name, body_start, sizeof(name));
+						clean_field(text, split + 1, sizeof(text));
+						if (name[0] == '\0') snprintf(name, sizeof(name), "Anonymous"); // Fall back when no name was given.
+						if (text[0] != '\0') {
+							append_chat_message(name, text);
+							printf("[CHAT] %s: %s\n", name, text); // Log the chat message in the server's terminal window.
+							fflush(stdout);
+							status = "200 OK";
+							reply = "Sent.";
+						}
+					}
+				}
+				send_reply(client_fd, status, reply);
+			}
+
+			// REMOVE A CHAT MESSAGE (ADMIN ONLY)
+			else if (strncmp(buffer, "POST /delete ", 13) == 0) { // Check if someone is trying to delete a chat message.
+				char expected[64];
+				snprintf(expected, sizeof(expected), "\r\nx-admin-token: %s\r\n", admin_token); // Same exact header match used by the existing POST check.
+				if (strstr(buffer, expected) == NULL) {
+					printf("[BLOCKED] Unauthorized delete attempt.\n\n");
+					fflush(stdout);
+					send_reply(client_fd, "401 Unauthorized", "Unauthorized: Invalid or missing token.");
+				} else if (body_start != NULL && delete_chat_message(atoi(body_start))) { // The body holds the message id.
+					printf("[CHAT] Message %d deleted by admin.\n\n", atoi(body_start));
+					fflush(stdout);
+					send_reply(client_fd, "200 OK", "Deleted.");
+				} else {
+					send_reply(client_fd, "404 Not Found", "No message with that id.");
+				}
 			}
 
 			// BROWSER PERMISSION CHECK

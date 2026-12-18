@@ -26,3 +26,24 @@ button {
 	font-weight: bold;
 	cursor: pointer;
 }
+#chatLog {
+	background: #121212;
+	border-radius: 6px;
+	height: 240px;
+	margin-top: 10px;
+	overflow-y: auto;
+	padding: 8px;
+	word-break: break-word;
+
+	> .chatMessage {
+		padding: 4px 0;
+
+		> .deleteButton {
+			display: inline;
+			margin-left: 8px;
+			margin-top: 0;
+			padding: 0 6px;
+			width: auto;
+		}
+	}
+}
