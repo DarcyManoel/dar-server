@@ -1,10 +1,10 @@
-const tokenInput = document.getElementById('tokenInput');
-tokenInput.value = localStorage.getItem('adminToken') || ''; // Pre-fill saved token if entered previously.
+const tokenInput = document.getElementById('token-input');
+tokenInput.value = localStorage.getItem('admin-token') || ''; // Pre-fill saved token if entered previously.
 
-document.getElementById('sendBtn').addEventListener('click', async () => {
-	const input = document.getElementById('msgInput');
+document.getElementById('send-button').addEventListener('click', async () => {
+	const input = document.getElementById('message-input');
 	const status = document.getElementById('status');
-	localStorage.setItem('adminToken', tokenInput.value); // Save token in browser so you don't retype it next time.
+	localStorage.setItem('admin-token', tokenInput.value); // Save token in browser so you don't retype it next time.
 	status.textContent = 'Sending...';
 	const response = await fetch('/', {
 		method: 'POST',
@@ -17,12 +17,12 @@ document.getElementById('sendBtn').addEventListener('click', async () => {
 	if (response.ok) input.value = '';
 });
 
-let chatLog = document.getElementById(`chatLog`)
-let nameInput = document.getElementById(`nameInput`)
-let chatInput = document.getElementById(`chatInput`)
+let chatLog = document.getElementById(`feed`)
+let nameInput = document.getElementById(`name-input`)
+let chatField = document.getElementById(`chat-field`)
 let statusLine = document.getElementById(`status`)
 
-nameInput.value = localStorage.getItem(`chatName`) || `` // Pre-fill the saved display name so you don't retype it next time.
+nameInput.value = localStorage.getItem(`chat-name`) || `` // Pre-fill the saved display name so you don't retype it next time.
 
 let loadMessages = async () => {
 	let response = await fetch(`/messages`)
@@ -38,24 +38,35 @@ let loadMessages = async () => {
 		let [messageId, timestampSeconds, authorName, ...textParts] = line.split(`\t`)
 
 		let messageRow = document.createElement(`div`)
-		messageRow.className = `chatMessage`
-		messageRow.title = new Date(Number(timestampSeconds) * 1000).toLocaleString() // Hovering a message shows when it was sent.
+		messageRow.className = `chat-message`
+
+		let timestampLabel = document.createElement(`small`)
+		timestampLabel.textContent = new Date(Number(timestampSeconds) * 1000).toLocaleString(undefined, {
+			year: 'numeric',
+			month: 'numeric',
+			day: 'numeric',
+			hour: 'numeric',
+			minute: '2-digit',
+			hour12: true
+		});
 
 		let nameLabel = document.createElement(`strong`)
-		nameLabel.textContent = `${authorName}: ` // textContent (never innerHTML) so posted text can never run as code.
+		nameLabel.textContent = authorName // textContent (never innerHTML) so posted text can never run as code.
 
 		let textLabel = document.createElement(`span`)
 		textLabel.textContent = textParts.join(`\t`)
 
-		messageRow.append(nameLabel, textLabel)
+		let buttons = document.createElement(`div`)
+		buttons.className = `buttons-wrapper`
 
 		if (tokenInput.value !== ``) { // Only show delete buttons when a token is typed in. The server still checks the token, this just hides buttons that could not work.
 			let deleteButton = document.createElement(`button`)
-			deleteButton.className = `deleteButton`
-			deleteButton.textContent = `\u00d7`
+			deleteButton.className = `delete-button`
 			deleteButton.addEventListener(`click`, () => deleteMessage(messageId))
-			messageRow.append(deleteButton)
+			buttons.append(deleteButton)
 		}
+
+		messageRow.append(nameLabel, timestampLabel, document.createElement(`br`), textLabel, buttons)
 
 		chatLog.append(messageRow)
 	}
@@ -65,11 +76,11 @@ let loadMessages = async () => {
 
 let sendMessage = async () => {
 	let nameText = nameInput.value.trim()
-	let messageText = chatInput.value.trim()
+	let messageText = chatField.value.trim()
 
 	if (messageText === ``) return
 
-	localStorage.setItem(`chatName`, nameText)
+	localStorage.setItem(`chat-name`, nameText)
 
 	let response = await fetch(`/send`, {
 		method: `POST`,
@@ -77,7 +88,7 @@ let sendMessage = async () => {
 	})
 
 	if (response.ok) {
-		chatInput.value = ``
+		chatField.value = ``
 		loadMessages() // Show the new message straight away instead of waiting for the next poll.
 	}
 }
@@ -95,9 +106,7 @@ let deleteMessage = async (messageId) => {
 	loadMessages()
 }
 
-document.getElementById(`chatSendBtn`).addEventListener(`click`, sendMessage)
-
-chatInput.addEventListener(`keydown`, (event) => {
+chatField.addEventListener(`keydown`, (event) => {
 	if (event.key === `Enter`) sendMessage() // Enter sends, like a normal chat box.
 })
 

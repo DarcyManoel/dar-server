@@ -7,17 +7,25 @@
 	<link rel="stylesheet" href="web.css">
 </head>
 <body>
-	<div class="card">
-		<h1>Server Online</h1>
-		<input type="password" id="tokenInput" placeholder="Enter Admin Token...">
-		<input type="text" id="msgInput" placeholder="Enter message...">
-		<button id="sendBtn">Send to Server</button>
+	<div id="toolbar">
+		<input type="text" id="name-input" placeholder="Your name...">
+		<input type="password" id="token-input" placeholder="Enter Admin Token...">
+		<input type="text" id="message-input" placeholder="Enter message...">
+		<button id="send-button">Send to Server</button>
 		<p id="status">Ready.</p>
-		<h2>Global Chat</h2>
-		<div id="chatLog"></div>
-		<input type="text" id="nameInput" placeholder="Your name...">
-		<input type="text" id="chatInput" placeholder="Type a message...">
-		<button id="chatSendBtn">Send</button>
+	</div>
+	<div id="content">
+		<div id="rooms">
+		</div>
+		<div id="feed-wrapper">
+			<div id="chat-input">
+				<input type="text" id="chat-field" placeholder="Type a message...">
+			</div>
+			<div id="feed-scroll">
+				<div id="feed"></div>
+			</div>
+		</div>
+		<div id="connections"></div>
 	</div>
 	<script src="web.js"></script>
 </body>
