@@ -8,13 +8,10 @@
 </head>
 <body>
 	<div id="toolbar">
-		<input type="text" id="name-input" placeholder="Your name...">
-		<button id="rename-button">Change name</button>
-		<small id="name-info"></small>
-		<input type="password" id="token-input" placeholder="Enter Admin Token...">
-		<input type="text" id="message-input" placeholder="Enter message...">
-		<button id="send-button">Send to Server</button>
-		<p id="status">Ready.</p>
+		<button id="profile-button">
+			<span id="profile-name"></span>
+			<small id="profile-role"></small>
+		</button>
 	</div>
 	<div id="content">
 		<div id="rooms">
@@ -31,6 +28,15 @@
 			<small>Connections</small>
 			<div id="connection-list"></div>
 		</div>
+	</div>
+	<div id="modal-backdrop">
+		<div id="profile-modal">
+			<input type="text" id="name-input" placeholder="New name...">
+			<div id="name-history"></div>
+		</div>
+	</div>
+	<div id="context-menu" hidden>
+		<button id="appoint-button">Make administrator</button>
 	</div>
 	<script src="web.js"></script>
 </body>

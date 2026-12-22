@@ -1,37 +1,24 @@
-const tokenInput = document.getElementById('token-input');
-tokenInput.value = localStorage.getItem('admin-token') || ''; // Pre-fill saved token if entered previously.
-
-document.getElementById('send-button').addEventListener('click', async () => {
-	const input = document.getElementById('message-input');
-	const status = document.getElementById('status');
-	localStorage.setItem('admin-token', tokenInput.value); // Save token in browser so you don't retype it next time.
-	status.textContent = 'Sending...';
-	const response = await fetch('/', {
-		method: 'POST',
-		headers: { 'x-admin-token': tokenInput.value },
-		body: input.value
-	});
-
-	const reply = await response.text();
-	status.textContent = reply;
-	if (response.ok) input.value = '';
-});
-
 let chatLog = document.getElementById(`feed`)
 let nameInput = document.getElementById(`name-input`)
-let nameInfo = document.getElementById(`name-info`)
-let renameButton = document.getElementById(`rename-button`)
+let profileButton = document.getElementById(`profile-button`)
+let profileName = document.getElementById(`profile-name`)
+let profileRole = document.getElementById(`profile-role`)
+let modalBackdrop = document.getElementById(`modal-backdrop`)
+let nameHistory = document.getElementById(`name-history`)
+let contextMenu = document.getElementById(`context-menu`)
+let appointButton = document.getElementById(`appoint-button`)
 let chatField = document.getElementById(`chat-field`)
-let statusLine = document.getElementById(`status`)
 
 let clientId = localStorage.getItem(`client-id`) || `` // Identifies this browser to the server so it is listed once, however many tabs are open.
 if (clientId === ``) {
-	clientId = Math.random().toString(36).slice(2) + Date.now().toString(36) // Not crypto.randomUUID, because it only exists on https or localhost pages and this page may be opened over plain http.
+	clientId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byteValue) => byteValue.toString(16).padStart(2, `0`)).join(``) // 32 hex characters from the browser's secure random source, because the id is now the only proof that you are an admin. Not crypto.randomUUID, because that only exists on https or localhost pages and this page may be opened over plain http.
 	localStorage.setItem(`client-id`, clientId)
 }
 
 let nameChangesLeft = 0 // Filled in by every heartbeat reply. The server is the authority, this copy only drives the buttons.
-let isAdmin = false // Filled in by every heartbeat reply. It only decides whether delete buttons are drawn, the server still checks the token on every delete.
+let isAdmin = false // Filled in by every heartbeat reply. It only decides whether delete buttons are drawn, the server still checks the role on every delete.
+let currentName = `` // Filled in by every heartbeat reply, so renaming to the name you already have can be skipped without asking.
+let appointTargetNumber = 0 // The client number of whoever the appoint menu was opened for.
 
 let loadMessages = async () => {
 	let response = await fetch(`/messages`)
@@ -69,7 +56,7 @@ let loadMessages = async () => {
 		let buttons = document.createElement(`div`)
 		buttons.className = `buttons-wrapper`
 
-		if (isAdmin) { // Only show delete buttons to admin clients. The server still checks the token, this just hides buttons that could not work.
+		if (isAdmin) { // Only show delete buttons to admin clients. The server still checks the role, this just hides buttons that could not work.
 			let deleteButton = document.createElement(`button`)
 			deleteButton.className = `delete-button`
 			deleteButton.addEventListener(`click`, () => deleteMessage(messageId))
@@ -94,21 +81,16 @@ let sendMessage = async () => {
 		body: `${clientId}\n${messageText}` // The server splits this at the first line break into client id and message, then looks up your name itself.
 	})
 
-	statusLine.textContent = await response.text()
 	if (response.ok) chatField.value = ``
 	loadMessages()
 }
 
 let deleteMessage = async (messageId) => {
-	let response = await fetch(`/delete`, {
+	await fetch(`/delete`, {
 		method: `POST`,
-		headers: {
-			[`x-admin-token`]: tokenInput.value
-		},
-		body: messageId
+		body: `${clientId}\n${messageId}` // The server checks that this client is an admin, so the page cannot delete anything on its own say-so.
 	})
 
-	statusLine.textContent = await response.text() // Show 'Deleted.' or the reason it failed.
 	loadMessages()
 }
 
@@ -118,15 +100,16 @@ chatField.addEventListener(`keydown`, (event) => {
 
 let connectionList = document.getElementById(`connection-list`)
 
+let checkNameLength = () => {
+	let isTooLong = new TextEncoder().encode(nameInput.value.trim()).length > 23 // The server keeps at most 23 bytes (MAX_NAME_LEN minus the end marker), and accents and emoji take more than one byte each.
+	nameInput.classList.toggle(`invalid`, isTooLong) // A red outline says why Enter does nothing.
+	return isTooLong
+}
+
 let changeName = async () => {
 	let newName = nameInput.value.trim()
 
-	if (newName === `` || nameChangesLeft <= 0) return
-
-	if (new TextEncoder().encode(newName).length > 23) { // The server keeps at most 23 bytes (MAX_NAME_LEN minus the end marker), and accents and emoji take more than one byte each.
-		statusLine.textContent = `That name is too long.`
-		return
-	}
+	if (newName === `` || newName === currentName || nameChangesLeft <= 0 || checkNameLength()) return // Nothing to change, no changes left, or the name is too long.
 
 	if (!confirm(`Change your name to ${newName}? This uses 1 of your ${nameChangesLeft} remaining name changes.`)) return // Ask first, because a change cannot be undone.
 
@@ -135,29 +118,81 @@ let changeName = async () => {
 		body: `${clientId}\n${newName}`
 	})
 
-	statusLine.textContent = await response.text() // Show 'Name changed.' or the reason it failed.
-
 	if (response.ok) nameInput.value = ``
 
 	refreshConnections() // Show the new name and the new count straight away.
+	loadNameHistory() // The name you just left joins the list under the box.
 }
 
-let unlockAdmin = async () => {
-	if (tokenInput.value === ``) return
-
-	let response = await fetch(`/unlock`, {
+let loadNameHistory = async () => {
+	let response = await fetch(`/names`, {
 		method: `POST`,
-		headers: {
-			[`x-admin-token`]: tokenInput.value
-		},
 		body: clientId
 	})
 
-	statusLine.textContent = await response.text() // Show 'Admin unlocked.' or the reason it failed.
+	if (!response.ok) return
 
-	if (response.ok) localStorage.setItem(`admin-token`, tokenInput.value) // Keep the token only once it has proved correct, so it is still there for deleting after a reload.
+	let historyText = await response.text()
 
-	refreshConnections() // Pick up the new role straight away.
+	let pastNames = []
+
+	for (let line of historyText.split(/\r?\n/)) {
+		if (line === ``) continue
+
+		let [pastName, pastRole] = line.split(`\t`)
+
+		pastNames.push({
+			name: pastName,
+			isAdmin: pastRole === `1`
+		})
+	}
+
+	pastNames.pop() // The newest entry is your current name, which is already shown at the top of the page.
+	pastNames.reverse() // Most recent previous name first.
+
+	nameHistory.replaceChildren()
+
+	for (let previousName of pastNames) {
+		let previousNameRow = document.createElement(`div`)
+		previousNameRow.className = `previous-name`
+		if (previousName.isAdmin) previousNameRow.classList.add(`admin`) // The highest role you held while you wore this name.
+		previousNameRow.textContent = previousName.name // textContent (never innerHTML) so a name can never run as code.
+
+		nameHistory.append(previousNameRow)
+	}
+}
+
+let openProfile = () => {
+	modalBackdrop.classList.add(`open`)
+	nameInput.value = ``
+	nameInput.classList.remove(`invalid`)
+	nameInput.focus()
+	loadNameHistory()
+}
+
+let closeProfile = () => {
+	modalBackdrop.classList.remove(`open`)
+}
+
+let showContextMenu = (event, connection) => {
+	event.stopPropagation() // Stops the page-wide click handler from closing the menu in the same click that opened it.
+
+	appointTargetNumber = connection.number
+
+	contextMenu.hidden = false
+	contextMenu.style.left = `${Math.min(event.clientX, window.innerWidth - contextMenu.offsetWidth - 8)}px` // Slide the menu left if it would run off the right edge, which matters because the connections list sits on the right.
+	contextMenu.style.top = `${Math.min(event.clientY, window.innerHeight - contextMenu.offsetHeight - 8)}px`
+}
+
+let appointAdmin = async () => {
+	contextMenu.hidden = true
+
+	await fetch(`/appoint`, {
+		method: `POST`,
+		body: `${clientId}\n${appointTargetNumber}` // The server checks that the sender is an admin, then promotes the client with this number.
+	})
+
+	refreshConnections() // Show the new admin in the list straight away.
 }
 
 let refreshConnections = async () => {
@@ -175,7 +210,7 @@ let refreshConnections = async () => {
 	for (let line of listText.split(/\r?\n/)) {
 		if (line === ``) continue
 
-		let [connectionName, isOnlineFlag, isYouFlag, lastSeenSeconds, changesLeft, role] = line.split(`\t`)
+		let [connectionName, isOnlineFlag, isYouFlag, lastSeenSeconds, changesLeft, role, clientNumber] = line.split(`\t`)
 
 		connections.push({
 			name: connectionName,
@@ -183,7 +218,8 @@ let refreshConnections = async () => {
 			isYou: isYouFlag === `1`,
 			lastSeenSeconds: Number(lastSeenSeconds),
 			changesLeft: Number(changesLeft),
-			isAdmin: role === `1`
+			isAdmin: role === `1`,
+			number: Number(clientNumber)
 		})
 	}
 
@@ -211,24 +247,31 @@ let refreshConnections = async () => {
 		}
 	] // The order here is the order on screen. Offline comes last and overrides roles, so an offline administrator is listed under Offline.
 
+	let viewerIsAdmin = connections.some((connection) => connection.isYou && connection.isAdmin) // Worked out before drawing, so every row knows whether it should be clickable.
+
 	for (let connection of connections) {
 		let connectionRow = document.createElement(`div`)
 		connectionRow.classList.add(`connection`)
 		connectionRow.classList.add(connection.isOnline ? `online` : `offline`)
 
-		if (connection.isYou) {
-			connectionRow.classList.add(`you`)
+		if (viewerIsAdmin && !connection.isAdmin) { // Admins can click anyone who is not an admin yet to open a menu for appointing them.
+			connectionRow.classList.add(`appointable`)
+			connectionRow.addEventListener(`click`, (event) => showContextMenu(event, connection))
+		}
 
-			if (isAdmin !== connection.isAdmin) { // The role just changed, for example right after unlocking.
+		if (connection.isYou) {
+			if (isAdmin !== connection.isAdmin) { // The role just changed, for example right after being appointed.
 				isAdmin = connection.isAdmin
 				loadMessages() // Redraw the chat now so the delete buttons appear or disappear straight away.
 			}
 
+			currentName = connection.name
 			nameChangesLeft = connection.changesLeft
-			let changesText = nameChangesLeft === 0 ? `no name changes left` : `${nameChangesLeft} name ${nameChangesLeft === 1 ? `change` : `changes`} left`
-			nameInfo.textContent = `You are ${connection.name} \u00b7 ${changesText}`
-			nameInput.disabled = nameChangesLeft === 0 // Block the box and button once every change is used.
-			renameButton.disabled = nameChangesLeft === 0
+			nameInput.placeholder = nameChangesLeft === 0 ? `No name changes left` : `New name (${nameChangesLeft} ${nameChangesLeft === 1 ? `change` : `changes`} left)...`
+			nameInput.disabled = nameChangesLeft === 0 // Block the box once every change is used.
+			profileName.textContent = connection.name
+			profileName.classList.toggle(`admin`, connection.isAdmin) // The big name wears the same role colour as everywhere else.
+			profileRole.textContent = connection.isAdmin ? `Administrator` : `` // Only admins get the fine print, and it stays uncoloured.
 		}
 
 		let statusMarker = document.createElement(`span`)
@@ -237,7 +280,7 @@ let refreshConnections = async () => {
 		let nameLabel = document.createElement(`span`)
 		nameLabel.className = `connection-name`
 		if (connection.isAdmin) nameLabel.classList.add(`admin`)
-		nameLabel.textContent = connection.isYou ? `${connection.name} (you)` : connection.name // textContent (never innerHTML) so a name can never run as code.
+		nameLabel.textContent = connection.name // textContent (never innerHTML) so a name can never run as code.
 
 		connectionRow.append(statusMarker, nameLabel)
 
@@ -256,12 +299,29 @@ let refreshConnections = async () => {
 	}
 }
 
-renameButton.addEventListener(`click`, changeName)
+profileButton.addEventListener(`click`, openProfile)
 
-tokenInput.addEventListener(`change`, unlockAdmin) // 'change' fires when the box is left or Enter is pressed after typing, so the token is checked once instead of on every keystroke.
+appointButton.addEventListener(`click`, appointAdmin)
+
+nameInput.addEventListener(`input`, checkNameLength)
 
 nameInput.addEventListener(`keydown`, (event) => {
-	if (event.key === `Enter`) changeName() // Enter asks to change the name, like the chat box.
+	if (event.key === `Enter`) changeName() // Enter asks to change the name, and the confirmation prompt has the final say.
+})
+
+modalBackdrop.addEventListener(`click`, (event) => {
+	if (event.target === modalBackdrop) closeProfile() // Only a click on the dark area closes the window, not clicks inside it.
+})
+
+document.addEventListener(`click`, () => {
+	contextMenu.hidden = true // Any click elsewhere closes the appoint menu.
+})
+
+document.addEventListener(`keydown`, (event) => {
+	if (event.key !== `Escape`) return
+
+	closeProfile()
+	contextMenu.hidden = true
 })
 
 loadMessages()

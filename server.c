@@ -2,7 +2,7 @@
 #include <stdio.h> // Standard I/O functions.
 #include <stdlib.h> // General utilities.
 #include <string.h> // String manipulation.
-#include <time.h> // Time functions for seeding random token generation.
+#include <time.h> // Time functions for message and client timestamps.
 
 // FILES FOR WEB ACCESS
 #include "web_html.h"
@@ -50,7 +50,7 @@
 #define FORGET_AFTER_SECONDS (60 * 60 * 24 * 30) // A client not seen for 30 days is forgotten completely. Change the 30 to change the time.
 #define ADMINS_FILE "data/admins.txt" // The ids of clients that have unlocked the admin role, one per line.
 #define ROLE_USER 0 // The default role everyone starts with.
-#define ROLE_ADMIN 1 // Given to a client once it enters the correct admin token.
+#define ROLE_ADMIN 1 // Held by the very first client ever, and by anyone an existing admin appoints.
 
 // KNOWN CLIENT TABLE
 typedef struct {
@@ -60,6 +60,7 @@ typedef struct {
 	int role; // ROLE_USER or ROLE_ADMIN. It is not stored in the clients file, the admins file remembers it instead.
 	char id[33]; // Random id made by the browser.
 	char names[MAX_NAME_CHANGES + 1][MAX_NAME_LEN]; // Every name this client has had, oldest first. The last one stored is the current name.
+	int name_roles[MAX_NAME_CHANGES + 1]; // The highest role held while each name was in use, in the same order as the names. This is what colours an old name in the rename window.
 } client_slot;
 client_slot *clients = NULL; // The list of every known client. It starts empty and grows as needed, so there is no maximum.
 int client_count = 0; // How many clients are in the list.
@@ -67,6 +68,7 @@ int client_capacity = 0; // How many clients the list has room for before it mus
 int next_client_number = 1; // The number the next brand new client receives. It only ever goes up, so no number is handed out twice.
 int clients_dirty = 0; // 1 when something changed since the last save to disk.
 time_t clients_last_saved = 0; // Clock time of the last save to disk.
+void make_client_admin(int index); // Declared early because record_client hands out the very first admin role before this helper is defined.
 
 // WEB FILE SEND HELPER
 void send_asset(socket_t client, const char *mime_type, const unsigned char *data, unsigned int len) {
@@ -78,33 +80,6 @@ void send_asset(socket_t client, const char *mime_type, const unsigned char *dat
 		mime_type, len);
 	WRITE_SOCKET(client, header, h_len); // Send the HTTP delivery label first.
 	WRITE_SOCKET(client, (const char *)data, len); // Send the raw file bytes immediately after.
-}
-
-// TOKEN GENERATION HELPER
-void load_or_create_token(char *token_out, size_t max_len) {
-	const char *filename = "data/admin_token.txt";
-	FILE *file = fopen(filename, "r"); // Try opening an existing token file.
-	if (file != NULL) { // Read the existing token if the file was found.
-		if (fgets(token_out, (int)max_len, file) != NULL) {
-			token_out[strcspn(token_out, "\r\n")] = '\0'; // Strip any trailing newline characters.
-		}
-		fclose(file);
-	} else {
-		const char charset[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-		int token_len = (max_len > 17) ? 16 : (int)max_len - 1; // Ensure the token always fits safely inside the buffer.
-		srand((unsigned int)time(NULL)); // Seed the random generator with the current clock time.
-		for (int i = 0; i < token_len; i++) {
-			token_out[i] = charset[rand() % (sizeof(charset) - 1)];
-		}
-		token_out[token_len] = '\0'; // Cap the end of the token string.
-
-		// Save the newly generated token to disk so it persists across restarts.
-		file = fopen(filename, "w");
-		if (file != NULL) {
-			fprintf(file, "%s\n", token_out);
-			fclose(file);
-		}
-	}
 }
 
 // PLAIN TEXT REPLY HELPER
@@ -139,6 +114,14 @@ int find_client(const char *id) {
 	return -1; // Not in the list.
 }
 
+// FIND CLIENT BY NUMBER HELPER
+int find_client_by_number(int number) {
+	for (int i = 0; i < client_count; i++) {
+		if (clients[i].number == number) return i; // Found, so give back its position in the list.
+	}
+	return -1; // No client has that number.
+}
+
 // CURRENT NAME HELPER
 const char *current_name(int index) {
 	return clients[index].names[clients[index].name_count - 1]; // The newest stored name is the current one.
@@ -170,12 +153,20 @@ int record_client(const char *id) {
 		clients[index].last_seen = now;
 		return index;
 	}
+	int has_admin = 0; // Becomes 1 if anyone at all already holds the admin role.
+	for (int i = 0; i < client_count; i++) {
+		if (clients[i].role == ROLE_ADMIN) {
+			has_admin = 1;
+			break;
+		}
+	}
 	index = add_client(id, next_client_number, now); // A brand new client takes the next number.
 	if (index == -1) return -1;
 	snprintf(clients[index].names[0], MAX_NAME_LEN, "anon%d", next_client_number); // Its starting name is 'anon' plus its number.
 	clients[index].name_count = 1;
 	next_client_number++;
 	clients_last_saved = 0; // Pretend the last save was long ago so the next request saves immediately.
+	if (!has_admin) make_client_admin(index); // Nobody is an admin yet, so the very first connection becomes one. After that, only an existing admin can appoint more.
 	return index;
 }
 
@@ -184,6 +175,7 @@ int rename_client(int index, const char *new_name) {
 	if (clients[index].name_count - 1 >= MAX_NAME_CHANGES) return 1; // Every change has been used, so refuse. 1 means 'no changes left'.
 	if (strcmp(current_name(index), new_name) == 0) return 2; // 2 means 'that is already the name'.
 	snprintf(clients[index].names[clients[index].name_count], MAX_NAME_LEN, "%s", new_name); // The new name goes after the old ones, so the history is kept.
+	clients[index].name_roles[clients[index].name_count] = clients[index].role; // The new name starts out with whatever role the client holds right now.
 	clients[index].name_count++;
 	clients_dirty = 1;
 	clients_last_saved = 0; // Save the change on the next request.
@@ -194,6 +186,9 @@ int rename_client(int index, const char *new_name) {
 void make_client_admin(int index) {
 	if (clients[index].role == ROLE_ADMIN) return; // Already an admin, so there is nothing new to save.
 	clients[index].role = ROLE_ADMIN;
+	clients[index].name_roles[clients[index].name_count - 1] = ROLE_ADMIN; // The name in use right now has now been held by an administrator, while earlier names keep what they had.
+	clients_dirty = 1;
+	clients_last_saved = 0; // Save the new name role on the next request.
 	FILE *file = fopen(ADMINS_FILE, "a"); // 'a' adds to the end and creates the file if missing.
 	if (file == NULL) return;
 	fprintf(file, "%s\n", clients[index].id); // Remember the id so the role survives a restart.
@@ -208,7 +203,10 @@ void load_admins(void) {
 	while (fgets(line, sizeof(line), file) != NULL) {
 		line[strcspn(line, "\r\n")] = '\0'; // Strip the trailing line break.
 		int index = find_client(line);
-		if (index != -1) clients[index].role = ROLE_ADMIN; // Hand the role back to a client that is already loaded.
+		if (index != -1) {
+			clients[index].role = ROLE_ADMIN; // Hand the role back to a client that is already loaded.
+			clients[index].name_roles[clients[index].name_count - 1] = ROLE_ADMIN; // And mark the name they use now as held by an administrator, whatever an older clients file said.
+		}
 	}
 	fclose(file);
 }
@@ -236,11 +234,11 @@ void forget_old_clients(void) {
 void save_clients(void) {
 	FILE *file = fopen(CLIENTS_TEMP_FILE, "w"); // Write a fresh copy to a scratch file first.
 	if (file == NULL) return;
-	fprintf(file, "%d\n", next_client_number); // The first line is the number the next new client will get.
+	fprintf(file, "v2\t%d\n", next_client_number); // The first line says this file stores a role with every name ('v2'), then gives the number the next new client will get.
 	for (int i = 0; i < client_count; i++) {
 		fprintf(file, "%s\t%d\t%ld", clients[i].id, clients[i].number, (long)clients[i].last_seen); // id, client number, last seen unix time.
 		for (int n = 0; n < clients[i].name_count; n++) {
-			fprintf(file, "\t%s", clients[i].names[n]); // Then every name this client has had, oldest first.
+			fprintf(file, "\t%s\t%d", clients[i].names[n], clients[i].name_roles[n]); // Then every name this client has had, oldest first, each followed by the highest role held under it.
 		}
 		fputc('\n', file);
 	}
@@ -263,8 +261,14 @@ void load_clients(void) {
 	FILE *file = fopen(CLIENTS_FILE, "r"); // Try opening the saved list from the last run.
 	if (file == NULL) return; // No file yet means nobody has connected before.
 	char line[512]; // Holds one saved client line at a time. The longest possible line is about 210 bytes.
-	if (fgets(line, sizeof(line), file) != NULL) { // The first line is the next client number.
-		next_client_number = atoi(line);
+	int file_version = 1; // Files written before name roles were stored have no version marker, so they count as version 1.
+	if (fgets(line, sizeof(line), file) != NULL) { // The first line is the next client number, marked 'v2' when each name is followed by its role.
+		if (strncmp(line, "v2\t", 3) == 0) {
+			file_version = 2;
+			next_client_number = atoi(line + 3);
+		} else {
+			next_client_number = atoi(line);
+		}
 		if (next_client_number < 1) next_client_number = 1;
 	}
 	while (fgets(line, sizeof(line), file) != NULL) {
@@ -276,9 +280,14 @@ void load_clients(void) {
 		if (id == NULL || number_text == NULL || last_seen_text == NULL || name == NULL) continue; // Skip damaged lines.
 		int index = add_client(id, atoi(number_text), (time_t)atol(last_seen_text));
 		if (index == -1) continue;
-		while (name != NULL && clients[index].name_count <= MAX_NAME_CHANGES) { // Every remaining piece is another name, up to the limit.
-			snprintf(clients[index].names[clients[index].name_count], MAX_NAME_LEN, "%s", name);
+		while (name != NULL && clients[index].name_count <= MAX_NAME_CHANGES) { // Every remaining piece is another name, up to the limit. Version 2 follows each name with its role.
+			int slot = clients[index].name_count; // Where this name goes in the history.
+			snprintf(clients[index].names[slot], MAX_NAME_LEN, "%s", name);
 			clients[index].name_count++;
+			if (file_version == 2) {
+				char *role_text = strtok(NULL, "\t");
+				clients[index].name_roles[slot] = (role_text != NULL && atoi(role_text) == ROLE_ADMIN) ? ROLE_ADMIN : ROLE_USER; // Anything unreadable counts as a normal client.
+			}
 			name = strtok(NULL, "\t");
 		}
 		if (clients[index].number >= next_client_number) next_client_number = clients[index].number + 1; // Guard against a counter that fell behind.
@@ -301,7 +310,7 @@ char *build_client_list(const char *viewer_id, unsigned int *len_out) {
 		int is_online = (now - clients[i].last_seen <= ONLINE_TIMEOUT_SECONDS); // Heard from recently means online.
 		int is_viewer = (strcmp(clients[i].id, viewer_id) == 0); // 1 marks the line belonging to whoever asked, so the page can add '(you)'.
 		int changes_left = is_viewer ? MAX_NAME_CHANGES - (clients[i].name_count - 1) : 0; // Only the asker is told how many name changes they have left.
-		used += (size_t)snprintf(out + used, capacity - used, "%s\t%d\t%d\t%ld\t%d\t%d\n", current_name(i), is_online, is_viewer, (long)clients[i].last_seen, changes_left, clients[i].role); // One line per client: name, online flag, you flag, last seen, changes left, role. Ids are never sent out.
+		used += (size_t)snprintf(out + used, capacity - used, "%s\t%d\t%d\t%ld\t%d\t%d\t%d\n", current_name(i), is_online, is_viewer, (long)clients[i].last_seen, changes_left, clients[i].role, clients[i].number); // One line per client: name, online flag, you flag, last seen, changes left, role, client number. The number is public and is how an admin points at someone to appoint. Ids are never sent out.
 	}
 	*len_out = (unsigned int)used;
 	return out; // The caller must free this once it has been sent.
@@ -436,17 +445,12 @@ int main(int argc, char *argv[]) {
 		return 1; // If another program is already using port 8000, bind() fails.
 	}
 
-	// LOAD OR GENERATE PERSISTENT ADMIN TOKEN
-	char admin_token[32] = {0}; // Reserves memory to hold the active admin token.
-	load_or_create_token(admin_token, sizeof(admin_token)); // Reads 'admin_token.txt' or creates it if missing.
-
 	// LOAD EVERY CLIENT SEEN IN EARLIER RUNS
 	load_clients(); // They all show as offline until their page sends its next heartbeat. Any older than the forget limit are dropped by the first clean-up.
 	load_admins(); // Must come after the clients are loaded, because it hands the admin role to clients already in the list.
 
 	listen(server_fd, 5); // Switches the socket into 'waiting for visitors' mode with a queue of 5.
 	printf("=== SERVER ONLINE (Port %d) ===\n", PORT);
-	printf("=== ADMIN TOKEN: %s ===\n", admin_token);
 	printf("Waiting for incoming connections...\n\n");
 	fflush(stdout);
 
@@ -537,16 +541,25 @@ int main(int argc, char *argv[]) {
 				send_reply(client_fd, status, reply);
 			}
 
-			// REMOVE A CHAT MESSAGE (ADMIN ONLY)
+			// REMOVE A CHAT MESSAGE (ADMINS ONLY)
 			else if (strncmp(buffer, "POST /delete ", 13) == 0) { // Check if someone is trying to delete a chat message.
-				char expected[64];
-				snprintf(expected, sizeof(expected), "\r\nx-admin-token: %s\r\n", admin_token); // Same exact header match used by the existing POST check.
-				if (strstr(buffer, expected) == NULL) {
-					printf("[BLOCKED] Unauthorized delete attempt.\n\n");
+				char client_id[33] = {0};
+				int message_id = 0;
+				if (body_start != NULL) {
+					char *split = strchr(body_start, '\n'); // The body is the client id, a line break, then the message id.
+					if (split != NULL) {
+						*split = '\0'; // Cut the body in two so 'body_start' is the id and 'split + 1' is the message id.
+						clean_field(client_id, body_start, sizeof(client_id));
+						message_id = atoi(split + 1);
+					}
+				}
+				int index = (client_id[0] != '\0') ? find_client(client_id) : -1;
+				if (index == -1 || clients[index].role != ROLE_ADMIN) { // The server's own record of the role decides, never anything the page claims.
+					printf("[BLOCKED] Delete attempt from a client that is not an admin.\n\n");
 					fflush(stdout);
-					send_reply(client_fd, "401 Unauthorized", "Unauthorized: Invalid or missing token.");
-				} else if (body_start != NULL && delete_chat_message(atoi(body_start))) { // The body holds the message id.
-					printf("[CHAT] Message %d deleted by admin.\n\n", atoi(body_start));
+					send_reply(client_fd, "403 Forbidden", "Forbidden: admins only.");
+				} else if (delete_chat_message(message_id)) {
+					printf("[CHAT] Message %d deleted by %s.\n\n", message_id, current_name(index));
 					fflush(stdout);
 					send_reply(client_fd, "200 OK", "Deleted.");
 				} else {
@@ -604,28 +617,51 @@ int main(int argc, char *argv[]) {
 				}
 			}
 
-			// UNLOCK THE ADMIN ROLE (NEEDS THE ADMIN TOKEN)
-			else if (strncmp(buffer, "POST /unlock ", 13) == 0) { // Check if a client is trying to become an admin.
-				char expected[64];
-				snprintf(expected, sizeof(expected), "\r\nx-admin-token: %s\r\n", admin_token); // Same exact header match used by the delete route.
+			// APPOINT ANOTHER CLIENT AS AN ADMIN (ADMINS ONLY)
+			else if (strncmp(buffer, "POST /appoint ", 14) == 0) { // Check if a client wants to appoint someone as an admin.
+				char client_id[33] = {0};
+				int target_number = 0;
+				if (body_start != NULL) {
+					char *split = strchr(body_start, '\n'); // The body is the appointing client's id, a line break, then the client number of the person to appoint.
+					if (split != NULL) {
+						*split = '\0'; // Cut the body in two so 'body_start' is the id and 'split + 1' is the number.
+						clean_field(client_id, body_start, sizeof(client_id));
+						target_number = atoi(split + 1);
+					}
+				}
+				int index = (client_id[0] != '\0') ? find_client(client_id) : -1;
+				if (index == -1 || clients[index].role != ROLE_ADMIN) { // Only an existing admin may appoint, and the server's own record decides.
+					printf("[BLOCKED] Appoint attempt from a client that is not an admin.\n\n");
+					fflush(stdout);
+					send_reply(client_fd, "403 Forbidden", "Forbidden: admins only.");
+				} else {
+					int target_index = find_client_by_number(target_number);
+					if (target_index == -1) {
+						send_reply(client_fd, "404 Not Found", "No client with that number.");
+					} else {
+						make_client_admin(target_index);
+						printf("[ROLE] %s appointed %s as an admin.\n\n", current_name(index), current_name(target_index));
+						fflush(stdout);
+						send_reply(client_fd, "200 OK", "Appointed.");
+					}
+				}
+			}
+
+			// SEND A CLIENT ITS OWN NAME HISTORY (PUBLIC)
+			else if (strncmp(buffer, "POST /names ", 12) == 0) { // Check if a page wants the list of names it has had.
 				char client_id[33] = {0};
 				if (body_start != NULL) clean_field(client_id, body_start, sizeof(client_id)); // The body is just the client id.
-				if (strstr(buffer, expected) == NULL) {
-					printf("[BLOCKED] Wrong admin token on an unlock attempt.\n\n");
-					fflush(stdout);
-					send_reply(client_fd, "401 Unauthorized", "Unauthorized: Invalid or missing token.");
-				} else if (client_id[0] == '\0') {
-					send_reply(client_fd, "400 Bad Request", "Missing client id.");
+				int index = (client_id[0] != '\0') ? find_client(client_id) : -1;
+				if (index == -1) {
+					send_reply(client_fd, "404 Not Found", "Unknown client.");
 				} else {
-					int index = record_client(client_id); // Look the client up, creating it if needed.
-					if (index == -1) {
-						send_reply(client_fd, "500 Internal Server Error", "Out of memory.");
-					} else {
-						make_client_admin(index);
-						printf("[ROLE] %s is now an admin.\n\n", current_name(index));
-						fflush(stdout);
-						send_reply(client_fd, "200 OK", "Admin unlocked.");
+					char names_list[256]; // Six names of up to 23 bytes plus separators come to well under 200 bytes.
+					size_t used = 0;
+					names_list[0] = '\0';
+					for (int n = 0; n < clients[index].name_count; n++) {
+						used += (size_t)snprintf(names_list + used, sizeof(names_list) - used, "%s\t%d\n", clients[index].names[n], clients[index].name_roles[n]); // One line per name, oldest first: the name, then the highest role held under it.
 					}
+					send_reply(client_fd, "200 OK", names_list);
 				}
 			}
 
@@ -639,33 +675,9 @@ int main(int argc, char *argv[]) {
 				WRITE_SOCKET(client_fd, response, (int)strlen(response)); // Send the permission approval back.
 			}
 
-			// INCOMING DATA MESSAGE
-			else if (strncmp(buffer, "POST ", 5) == 0) { // Check if a device is sending a message payload.
-
-				// ADMIN VERIFICATION
-				char expected[64];
-				snprintf(expected, sizeof(expected), "\r\nx-admin-token: %s\r\n", admin_token); // Match exact header line and case-sensitive token.
-
-				const char *status = "401 Unauthorized"; // Default HTTP status when token verification fails.
-				const char *reply = "Unauthorized: Invalid or missing token."; // Default reply text when rejected.
-				if (strstr(buffer, expected) != NULL) { // Verify the incoming request carries the matching admin token.
-					char *message = (body_start != NULL) ? body_start : "(empty)"; // Point to the message body after headers.
-					printf("[IN]  %s\n", message); // Print the incoming message to the server's terminal window.
-					status = "200 OK"; // Set HTTP status to approved.
-					reply = "Received by server."; // Set confirmation text for valid requests.
-					printf("[OUT] %s\n\n", reply); // Log the outgoing confirmation.
-				} else {
-					printf("[BLOCKED] Unauthorized POST attempt.\n\n"); // Log rejected attempts in the server console.
-				}
-				fflush(stdout); // Force terminal output to print immediately.
-
-				int r_len = snprintf(response, sizeof(response),
-					"HTTP/1.1 %s\r\n" // Insert either '200 OK' or '401 Unauthorized'.
-					"Access-Control-Allow-Origin: *\r\n" // Allow the browser to read this reply.
-					"Content-Type: text/plain\r\n" // Tell the browser the reply is plain text.
-					"Content-Length: %zu\r\n\r\n%s", // Exact byte length followed by the reply text.
-					status, strlen(reply), reply);
-				WRITE_SOCKET(client_fd, response, r_len); // Send the formatted HTTP reply once.
+			// ANYTHING ELSE SENT BY POST
+			else if (strncmp(buffer, "POST ", 5) == 0) { // Check if a device is sending something this server has no route for.
+				send_reply(client_fd, "404 Not Found", "Unknown request."); // Every real POST route sits above this one, so whatever reaches here is a mistake.
 			}
 		}
 		CLOSE_SOCKET(client_fd); // Stop the connection with this specific visitor to continue the loop for listening for connections.
