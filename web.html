@@ -9,6 +9,8 @@
 <body>
 	<div id="toolbar">
 		<input type="text" id="name-input" placeholder="Your name...">
+		<button id="rename-button">Change name</button>
+		<small id="name-info"></small>
 		<input type="password" id="token-input" placeholder="Enter Admin Token...">
 		<input type="text" id="message-input" placeholder="Enter message...">
 		<button id="send-button">Send to Server</button>
@@ -25,7 +27,10 @@
 				<div id="feed"></div>
 			</div>
 		</div>
-		<div id="connections"></div>
+		<div id="connections">
+			<small>Connections</small>
+			<div id="connection-list"></div>
+		</div>
 	</div>
 	<script src="web.js"></script>
 </body>

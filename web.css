@@ -88,7 +88,12 @@ body {
 						word-wrap: wrap;
 
 						>strong{
+							color: #f1c40f;
 							padding-right: .5em;
+
+							&.admin {
+								color: #00bfff;
+							}
 						}
 						>.buttons-wrapper {
 							background: #000;
@@ -149,6 +154,61 @@ body {
 		}
 		>#connections {
 			flex: 1;
+			overflow-y: auto;
+			padding: .5em 1em;
+
+			>#connection-list {
+				display: flex;
+				flex-direction: column;
+				gap: .5em;
+				padding-top: .5em;
+
+				>.group-heading {
+					color: darkgray;
+					font-size: .75em;
+					font-weight: bold;
+					padding-top: .5em;
+				}
+				>.connection {
+					align-items: center;
+					display: flex;
+					flex-wrap: wrap;
+					gap: .5em;
+					word-break: break-word;
+
+					>.status-marker {
+						border: 2px solid #0a84ff;
+						border-radius: 50%;
+						box-sizing: border-box;
+						flex-shrink: 0;
+						height: .6em;
+						width: .6em;
+					}
+					&.online >.status-marker {
+						background: #0a84ff;
+					}
+					>.connection-name {
+						color: #f1c40f;
+
+						&.admin {
+							color: #00bfff;
+						}
+					}
+					&.offline {
+						color: darkgray;
+
+						>.status-marker {
+							border-color: darkgray;
+						}
+						>.connection-name {
+							opacity: .5;
+						}
+					}
+					&.you >.connection-name {
+						font-weight: bold;
+					}
+				}
+			}
 		}
 	}
 }
