@@ -1,11 +1,13 @@
 let chatLog = document.getElementById(`feed`)
 let nameInput = document.getElementById(`name-input`)
-let profileButton = document.getElementById(`profile-button`)
-let profileName = document.getElementById(`profile-name`)
+let profileName = document.getElementById(`profile-name`) // The big name in the toolbar. It is also the button that opens the rename window.
 let profileRole = document.getElementById(`profile-role`)
 let modalBackdrop = document.getElementById(`modal-backdrop`)
 let nameHistory = document.getElementById(`name-history`)
-let contextMenu = document.getElementById(`context-menu`)
+let profileCard = document.getElementById(`profile-card`)
+let cardName = document.getElementById(`card-name`)
+let cardRole = document.getElementById(`card-role`)
+let cardDetails = document.getElementById(`card-details`)
 let appointButton = document.getElementById(`appoint-button`)
 let chatField = document.getElementById(`chat-field`)
 
@@ -18,7 +20,7 @@ if (clientId === ``) {
 let nameChangesLeft = 0 // Filled in by every heartbeat reply. The server is the authority, this copy only drives the buttons.
 let isAdmin = false // Filled in by every heartbeat reply. It only decides whether delete buttons are drawn, the server still checks the role on every delete.
 let currentName = `` // Filled in by every heartbeat reply, so renaming to the name you already have can be skipped without asking.
-let appointTargetNumber = 0 // The client number of whoever the appoint menu was opened for.
+let openCardNumber = 0 // The client number of whoever the profile window is showing, or 0 while it is closed.
 
 let loadMessages = async () => {
 	let response = await fetch(`/messages`)
@@ -124,6 +126,24 @@ let changeName = async () => {
 	loadNameHistory() // The name you just left joins the list under the box.
 }
 
+let formatDate = (seconds) => seconds === 0 ? `Unknown` : new Date(seconds * 1000).toLocaleDateString(undefined, {
+	year: `numeric`,
+	month: `short`,
+	day: `numeric`
+}) // A time of 0 means the server never recorded it, which happens for entries saved before dates were kept.
+
+let formatIdleTime = (idleSeconds) => {
+	let minutes = Math.floor(idleSeconds / 60)
+	let hours = Math.floor(minutes / 60)
+	let days = Math.floor(hours / 24)
+
+	if (days >= 1) return `${days} ${days === 1 ? `day` : `days`} ago`
+	if (hours >= 1) return `${hours} ${hours === 1 ? `hour` : `hours`} ago`
+	if (minutes >= 1) return `${minutes} ${minutes === 1 ? `minute` : `minutes`} ago`
+
+	return `less than a minute ago` // Offline starts after 10 seconds of silence, so this is the shortest an offline client can show.
+}
+
 let loadNameHistory = async () => {
 	let response = await fetch(`/names`, {
 		method: `POST`,
@@ -134,31 +154,39 @@ let loadNameHistory = async () => {
 
 	let historyText = await response.text()
 
-	let pastNames = []
+	let names = []
 
 	for (let line of historyText.split(/\r?\n/)) {
 		if (line === ``) continue
 
-		let [pastName, pastRole] = line.split(`\t`)
+		let [pastName, pastRole, endedSeconds] = line.split(`\t`)
 
-		pastNames.push({
+		names.push({
 			name: pastName,
-			isAdmin: pastRole === `1`
+			isAdmin: pastRole === `1`,
+			endedSeconds: Number(endedSeconds)
 		})
 	}
 
-	pastNames.pop() // The newest entry is your current name, which is already shown at the top of the page.
-	pastNames.reverse() // Most recent previous name first.
+	names.reverse() // Newest first, so the name you have now sits at the top.
 
 	nameHistory.replaceChildren()
 
-	for (let previousName of pastNames) {
-		let previousNameRow = document.createElement(`div`)
-		previousNameRow.className = `previous-name`
-		if (previousName.isAdmin) previousNameRow.classList.add(`admin`) // The highest role you held while you wore this name.
-		previousNameRow.textContent = previousName.name // textContent (never innerHTML) so a name can never run as code.
+	for (let [position, entry] of names.entries()) {
+		let nameEntry = document.createElement(`div`)
+		nameEntry.className = `name-entry`
 
-		nameHistory.append(previousNameRow)
+		let entryName = document.createElement(`span`)
+		entryName.className = `entry-name`
+		if (entry.isAdmin) entryName.classList.add(`admin`) // The highest role you held while you wore this name.
+		entryName.textContent = entry.name // textContent (never innerHTML) so a name can never run as code.
+
+		let entryDate = document.createElement(`small`)
+		entryDate.className = `entry-date`
+		entryDate.textContent = position === 0 ? `Now` : formatDate(entry.endedSeconds) // The newest entry is the name in use, so it was last used right now. Older ones show the day they were replaced.
+
+		nameEntry.append(entryName, entryDate)
+		nameHistory.append(nameEntry)
 	}
 }
 
@@ -174,25 +202,81 @@ let closeProfile = () => {
 	modalBackdrop.classList.remove(`open`)
 }
 
-let showContextMenu = (event, connection) => {
-	event.stopPropagation() // Stops the page-wide click handler from closing the menu in the same click that opened it.
+let renderProfileCard = (connection) => {
+	cardName.textContent = connection.name // textContent (never innerHTML) so a name can never run as code.
+	cardName.classList.toggle(`admin`, connection.isAdmin)
+	cardRole.textContent = connection.isAdmin ? `Administrator` : `Client`
 
-	appointTargetNumber = connection.number
+	let details = [
+		{
+			label: `Client number`,
+			value: `#${connection.number}`
+		},
+		{
+			label: `First connected`,
+			value: formatDate(connection.firstSeenSeconds)
+		},
+		{
+			label: `Last seen`,
+			value: connection.isOnline ? `now` : formatIdleTime(connection.idleSeconds)
+		},
+		{
+			label: `Name changes`,
+			value: `${connection.nameChanges}`
+		}
+	]
 
-	contextMenu.hidden = false
-	contextMenu.style.left = `${Math.min(event.clientX, window.innerWidth - contextMenu.offsetWidth - 8)}px` // Slide the menu left if it would run off the right edge, which matters because the connections list sits on the right.
-	contextMenu.style.top = `${Math.min(event.clientY, window.innerHeight - contextMenu.offsetHeight - 8)}px`
+	cardDetails.replaceChildren()
+
+	for (let detail of details) {
+		let detailRow = document.createElement(`div`)
+		detailRow.className = `detail`
+
+		let detailLabel = document.createElement(`small`)
+		detailLabel.textContent = detail.label
+
+		let detailValue = document.createElement(`span`)
+		detailValue.textContent = detail.value
+
+		detailRow.append(detailLabel, detailValue)
+		cardDetails.append(detailRow)
+	}
+
+	appointButton.hidden = !isAdmin || connection.isAdmin // Only an admin sees the button, and only for someone who is not an admin yet.
+}
+
+let showProfileCard = (event, connection) => {
+	event.stopPropagation() // Stops the page-wide click handler from closing the window in the same click that opened it.
+
+	openCardNumber = connection.number
+	renderProfileCard(connection)
+
+	profileCard.classList.add(`open`) // Shown before measuring, because a hidden element has no size.
+
+	let gap = 12 // Space between the cursor and the window.
+	let margin = 8 // Space kept free at every screen edge.
+	let cardWidth = profileCard.offsetWidth
+	let cardHeight = profileCard.offsetHeight
+
+	let leftEdge = event.clientX + gap // Prefer the right side of the cursor, and flip to the left when there is no room, which is usual because the connections list sits on the right.
+	if (leftEdge + cardWidth > window.innerWidth - margin) leftEdge = event.clientX - gap - cardWidth
+
+	profileCard.style.left = `${Math.max(margin, Math.min(leftEdge, window.innerWidth - cardWidth - margin))}px` // The last clamp keeps the whole window on screen whatever happens above.
+	profileCard.style.top = `${Math.max(margin, Math.min(event.clientY - gap, window.innerHeight - cardHeight - margin))}px`
+}
+
+let closeProfileCard = () => {
+	openCardNumber = 0
+	profileCard.classList.remove(`open`)
 }
 
 let appointAdmin = async () => {
-	contextMenu.hidden = true
-
 	await fetch(`/appoint`, {
 		method: `POST`,
-		body: `${clientId}\n${appointTargetNumber}` // The server checks that the sender is an admin, then promotes the client with this number.
+		body: `${clientId}\n${openCardNumber}` // The server checks that the sender is an admin, then promotes the client with this number.
 	})
 
-	refreshConnections() // Show the new admin in the list straight away.
+	refreshConnections() // The open window redraws itself from the fresh list, so the button disappears once the appointment has worked.
 }
 
 let refreshConnections = async () => {
@@ -210,7 +294,7 @@ let refreshConnections = async () => {
 	for (let line of listText.split(/\r?\n/)) {
 		if (line === ``) continue
 
-		let [connectionName, isOnlineFlag, isYouFlag, lastSeenSeconds, changesLeft, role, clientNumber] = line.split(`\t`)
+		let [connectionName, isOnlineFlag, isYouFlag, lastSeenSeconds, changesLeft, role, clientNumber, firstSeenSeconds, idleSeconds, nameChanges] = line.split(`\t`)
 
 		connections.push({
 			name: connectionName,
@@ -219,7 +303,10 @@ let refreshConnections = async () => {
 			lastSeenSeconds: Number(lastSeenSeconds),
 			changesLeft: Number(changesLeft),
 			isAdmin: role === `1`,
-			number: Number(clientNumber)
+			number: Number(clientNumber),
+			firstSeenSeconds: Number(firstSeenSeconds),
+			idleSeconds: Number(idleSeconds),
+			nameChanges: Number(nameChanges)
 		})
 	}
 
@@ -247,17 +334,12 @@ let refreshConnections = async () => {
 		}
 	] // The order here is the order on screen. Offline comes last and overrides roles, so an offline administrator is listed under Offline.
 
-	let viewerIsAdmin = connections.some((connection) => connection.isYou && connection.isAdmin) // Worked out before drawing, so every row knows whether it should be clickable.
-
 	for (let connection of connections) {
 		let connectionRow = document.createElement(`div`)
 		connectionRow.classList.add(`connection`)
 		connectionRow.classList.add(connection.isOnline ? `online` : `offline`)
 
-		if (viewerIsAdmin && !connection.isAdmin) { // Admins can click anyone who is not an admin yet to open a menu for appointing them.
-			connectionRow.classList.add(`appointable`)
-			connectionRow.addEventListener(`click`, (event) => showContextMenu(event, connection))
-		}
+		connectionRow.addEventListener(`click`, (event) => showProfileCard(event, connection)) // Every row opens that person's profile window.
 
 		if (connection.isYou) {
 			if (isAdmin !== connection.isAdmin) { // The role just changed, for example right after being appointed.
@@ -297,11 +379,24 @@ let refreshConnections = async () => {
 
 		connectionList.append(groupHeading, ...group.rows)
 	}
+
+	if (openCardNumber !== 0) { // A profile window is open, so bring it up to date instead of leaving 'now' and 'ago' frozen.
+		let openConnection = connections.find((connection) => connection.number === openCardNumber)
+
+		if (openConnection) renderProfileCard(openConnection)
+		else closeProfileCard() // That client has been forgotten.
+	}
 }
 
-profileButton.addEventListener(`click`, openProfile)
+profileName.addEventListener(`click`, openProfile)
 
 appointButton.addEventListener(`click`, appointAdmin)
+
+profileCard.addEventListener(`click`, (event) => {
+	event.stopPropagation() // Clicks inside the window must not reach the page-wide handler that closes it.
+})
+
+window.addEventListener(`resize`, closeProfileCard) // The window was placed for the old screen size, so it is simply closed.
 
 nameInput.addEventListener(`input`, checkNameLength)
 
@@ -314,14 +409,53 @@ modalBackdrop.addEventListener(`click`, (event) => {
 })
 
 document.addEventListener(`click`, () => {
-	contextMenu.hidden = true // Any click elsewhere closes the appoint menu.
+	closeProfileCard() // Any click elsewhere closes the profile window.
 })
 
 document.addEventListener(`keydown`, (event) => {
 	if (event.key !== `Escape`) return
 
 	closeProfile()
-	contextMenu.hidden = true
+	closeProfileCard()
+})
+
+let contentContainer = document.getElementById(`content`)
+let touchStartX = 0
+let touchCurrentX = 0
+
+window.addEventListener(`touchstart`, (event) => {
+	if (window.innerWidth > 768) return
+	touchStartX = event.touches[0].clientX
+	touchCurrentX = touchStartX
+}, { passive: true })
+
+window.addEventListener(`touchmove`, (event) => {
+	if (window.innerWidth > 768) return
+	touchCurrentX = event.touches[0].clientX
+}, { passive: true })
+
+window.addEventListener(`touchend`, () => {
+	if (window.innerWidth > 768) return
+	let diff = touchCurrentX - touchStartX
+	let threshold = 60
+
+	if (Math.abs(diff) < threshold) return
+
+	if (touchStartX < 30 && diff > 0) {
+		contentContainer.classList.remove(`show-right`)
+		contentContainer.classList.add(`show-left`)
+	} else if (touchStartX > window.innerWidth - 30 && diff < 0) {
+		contentContainer.classList.remove(`show-left`)
+		contentContainer.classList.add(`show-right`)
+	} else {
+		if (diff > threshold && contentContainer.classList.contains(`show-right`)) {
+			contentContainer.classList.remove(`show-right`)
+			contentContainer.classList.add(`show-left`)
+		} else if (diff < -threshold && contentContainer.classList.contains(`show-left`)) {
+			contentContainer.classList.remove(`show-left`)
+			contentContainer.classList.add(`show-right`)
+		}
+	}
 })
 
 loadMessages()

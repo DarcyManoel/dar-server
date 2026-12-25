@@ -8,10 +8,10 @@
 </head>
 <body>
 	<div id="toolbar">
-		<button id="profile-button">
-			<span id="profile-name"></span>
+		<div id="profile">
+			<button id="profile-name"></button>
 			<small id="profile-role"></small>
-		</button>
+		</div>
 	</div>
 	<div id="content">
 		<div id="rooms">
@@ -25,7 +25,6 @@
 			</div>
 		</div>
 		<div id="connections">
-			<small>Connections</small>
 			<div id="connection-list"></div>
 		</div>
 	</div>
@@ -35,8 +34,11 @@
 			<div id="name-history"></div>
 		</div>
 	</div>
-	<div id="context-menu" hidden>
-		<button id="appoint-button">Make administrator</button>
+	<div id="profile-card">
+		<div id="card-name"></div>
+		<small id="card-role"></small>
+		<div id="card-details"></div>
+		<button id="appoint-button" hidden>Make administrator</button>
 	</div>
 	<script src="web.js"></script>
 </body>
