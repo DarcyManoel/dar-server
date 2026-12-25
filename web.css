@@ -347,17 +347,6 @@ body {
 					padding: .25em .5em;
 					word-break: break-word;
 
-					>.status-marker {
-						border: 2px solid #0a84ff;
-						border-radius: 50%;
-						box-sizing: border-box;
-						flex-shrink: 0;
-						height: .6em;
-						width: .6em;
-					}
-					&.online >.status-marker {
-						background: #0a84ff;
-					}
 					>.connection-name {
 						color: #f1c40f;
 
@@ -368,9 +357,6 @@ body {
 					&.offline {
 						color: darkgray;
 
-						>.status-marker {
-							border-color: darkgray;
-						}
 						>.connection-name {
 							opacity: .5;
 						}
