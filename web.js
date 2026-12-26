@@ -419,43 +419,148 @@ document.addEventListener(`keydown`, (event) => {
 	closeProfileCard()
 })
 
-let contentContainer = document.getElementById(`content`)
-let touchStartX = 0
-let touchCurrentX = 0
+let content = document.getElementById(`content`)
+let rooms = document.getElementById(`rooms`)
+let connectionsPanel = document.getElementById(`connections`)
+let scrim = document.getElementById(`scrim`)
 
-window.addEventListener(`touchstart`, (event) => {
-	if (window.innerWidth > 768) return
-	touchStartX = event.touches[0].clientX
-	touchCurrentX = touchStartX
-}, { passive: true })
+let panelState = `center` // What a phone is showing on top of the chat: `left` (rooms), `right` (connections) or `center` (neither, just the chat).
+let dragPointerId = null // The finger (or mouse button) being followed, or null while nothing is being dragged.
+let dragMode = `` // Empty until the direction of the drag is known, then `horizontal` (this code moves the panels) or `vertical` (the browser scrolls the chat).
+let dragStartX = 0
+let dragStartY = 0
+let dragLastX = 0
+let dragLastTime = 0
+let dragVelocity = 0 // Pixels per millisecond at the latest movement, positive when moving right.
+let dragPosition = 0 // Where the drag has taken the panels. 0 is both closed, the panel width is the left panel fully open and minus the panel width is the right panel fully open.
+let didDrag = false // True once a drag has moved the panels, so the click that follows the release can be thrown away.
 
-window.addEventListener(`touchmove`, (event) => {
-	if (window.innerWidth > 768) return
-	touchCurrentX = event.touches[0].clientX
-}, { passive: true })
+let isPhoneLayout = () => window.matchMedia(`(max-width: 768px)`).matches // Must use the same width as the @media rule in the stylesheet.
 
-window.addEventListener(`touchend`, () => {
-	if (window.innerWidth > 768) return
-	let diff = touchCurrentX - touchStartX
-	let threshold = 60
+let getRestingPosition = (state) => {
+	if (state === `left`) return rooms.offsetWidth
+	if (state === `right`) return -rooms.offsetWidth // Both side panels are the same width.
 
-	if (Math.abs(diff) < threshold) return
+	return 0
+}
 
-	if (touchStartX < 30 && diff > 0) {
-		contentContainer.classList.remove(`show-right`)
-		contentContainer.classList.add(`show-left`)
-	} else if (touchStartX > window.innerWidth - 30 && diff < 0) {
-		contentContainer.classList.remove(`show-left`)
-		contentContainer.classList.add(`show-right`)
-	} else {
-		if (diff > threshold && contentContainer.classList.contains(`show-right`)) {
-			contentContainer.classList.remove(`show-right`)
-			contentContainer.classList.add(`show-left`)
-		} else if (diff < -threshold && contentContainer.classList.contains(`show-left`)) {
-			contentContainer.classList.remove(`show-left`)
-			contentContainer.classList.add(`show-right`)
+let renderPosition = (position) => {
+	let panelWidth = rooms.offsetWidth
+
+	rooms.style.transform = `translateX(${-panelWidth + Math.max(position, 0)}px)` // Closed, the left panel sits one panel width off the left edge, and dragging right pulls it in.
+	connectionsPanel.style.transform = `translateX(${panelWidth + Math.min(position, 0)}px)` // The right panel is the mirror image of that.
+	scrim.style.opacity = `${(Math.abs(position) / panelWidth) * .5}` // The chat darkens as either panel comes in.
+}
+
+let showPanel = (state) => {
+	panelState = state
+	content.classList.toggle(`show-left`, state === `left`)
+	content.classList.toggle(`show-right`, state === `right`)
+	content.classList.remove(`dragging`) // Switches the animation back on.
+
+	rooms.style.transform = `` // Handing the panels back to the stylesheet is what makes them slide to their resting place.
+	connectionsPanel.style.transform = ``
+	scrim.style.opacity = ``
+}
+
+let startDrag = (event) => {
+	if (!isPhoneLayout() || dragPointerId !== null) return // Not a phone, or a second finger.
+	if (event.pointerType === `mouse` && event.button !== 0) return
+	if (event.target.tagName === `INPUT`) return // Dragging inside a text box selects text instead.
+
+	dragPointerId = event.pointerId
+	dragMode = ``
+	dragStartX = event.clientX
+	dragStartY = event.clientY
+	dragLastX = event.clientX
+	dragLastTime = event.timeStamp
+	dragVelocity = 0
+	dragPosition = getRestingPosition(panelState)
+	didDrag = false
+}
+
+let moveDrag = (event) => {
+	if (event.pointerId !== dragPointerId) return
+
+	let deltaX = event.clientX - dragStartX
+	let deltaY = event.clientY - dragStartY
+
+	if (dragMode === ``) {
+		if (Math.hypot(deltaX, deltaY) < 10) return // Too small to tell which way the finger is going, and small enough to still be a tap.
+
+		dragMode = Math.abs(deltaX) > Math.abs(deltaY) ? `horizontal` : `vertical`
+
+		if (dragMode === `horizontal`) {
+			didDrag = true
+			content.classList.add(`dragging`) // Switches the animation off so the panels follow the finger exactly.
+			content.setPointerCapture(event.pointerId) // Keeps the movements coming even when the finger leaves the element it started on.
 		}
 	}
+
+	if (dragMode !== `horizontal`) return // A vertical drag is the browser's business, it scrolls the chat or the list.
+
+	let panelWidth = rooms.offsetWidth
+
+	dragPosition = Math.max(-panelWidth, Math.min(panelWidth, getRestingPosition(panelState) + deltaX)) // Never drag further than a side panel fully open, and only one side panel can be open at a time.
+
+	let elapsed = event.timeStamp - dragLastTime
+	if (elapsed > 0) dragVelocity = (event.clientX - dragLastX) / elapsed
+	dragLastX = event.clientX
+	dragLastTime = event.timeStamp
+
+	renderPosition(dragPosition)
+}
+
+let endDrag = (event) => {
+	if (event.pointerId !== dragPointerId) return
+
+	dragPointerId = null
+
+	if (dragMode !== `horizontal`) return
+
+	let panelWidth = rooms.offsetWidth
+	let flickDistance = Math.max(-panelWidth / 2, Math.min(panelWidth / 2, dragVelocity * 150)) // Carries a quick flick a little further than the finger went so a short fast swipe still opens a panel, but never far enough to jump from one side panel to the other.
+	let projectedPosition = dragPosition + flickDistance
+
+	let positions = [
+		{
+			state: `left`,
+			position: panelWidth
+		},
+		{
+			state: `center`,
+			position: 0
+		},
+		{
+			state: `right`,
+			position: -panelWidth
+		}
+	]
+
+	positions.sort((first, second) => Math.abs(projectedPosition - first.position) - Math.abs(projectedPosition - second.position))
+
+	showPanel(positions[0].state) // Settle on whichever of the three resting positions is nearest.
+}
+
+content.addEventListener(`pointerdown`, startDrag)
+content.addEventListener(`pointermove`, moveDrag)
+content.addEventListener(`pointerup`, endDrag)
+content.addEventListener(`pointercancel`, endDrag)
+
+content.addEventListener(`click`, (event) => {
+	if (!didDrag) return
+
+	didDrag = false
+	event.preventDefault()
+	event.stopPropagation() // The release of a drag must not also count as a tap on whatever is underneath.
+}, true)
+
+scrim.addEventListener(`click`, () => {
+	showPanel(`center`) // A tap on the darkened chat slides the open panel away. The scrim only catches taps while a panel is open.
+})
+
+window.addEventListener(`resize`, () => {
+	if (!isPhoneLayout()) showPanel(`center`) // On a wide screen both side panels are always visible, so forget which one was open.
 })
 
 loadMessages()
