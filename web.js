@@ -3,9 +3,11 @@ let nameInput = document.getElementById(`name-input`)
 let profileName = document.getElementById(`profile-name`) // The big name in the toolbar. It is also the button that opens the rename window.
 let profileRole = document.getElementById(`profile-role`)
 let modalBackdrop = document.getElementById(`modal-backdrop`)
+let profileModal = document.getElementById(`profile-modal`)
 let nameHistory = document.getElementById(`name-history`)
 let profileCard = document.getElementById(`profile-card`)
 let cardName = document.getElementById(`card-name`)
+let cardNumber = document.getElementById(`card-number`)
 let cardRole = document.getElementById(`card-role`)
 let cardDetails = document.getElementById(`card-details`)
 let appointButton = document.getElementById(`appoint-button`)
@@ -22,6 +24,7 @@ let nameChangesLeft = 0 // Filled in by every heartbeat reply. The server is the
 let isAdmin = false // Filled in by every heartbeat reply. It only decides whether delete buttons are drawn, the server still checks the role on every delete.
 let currentName = `` // Filled in by every heartbeat reply, so renaming to the name you already have can be skipped without asking.
 let openCardNumber = 0 // The client number of whoever the profile window is showing, or 0 while it is closed.
+let cardLastSeenText = `` // What the open profile window says under 'Last seen', so the name list can say the same about the name in use.
 
 let loadMessages = async () => {
 	let response = await fetch(`/messages`)
@@ -163,10 +166,10 @@ let formatIdleTime = (idleSeconds) => {
 	return `less than a minute ago` // Offline starts after 10 seconds of silence, so this is the shortest an offline client can show.
 }
 
-let loadNameHistory = async () => {
+let loadNameHistory = async (targetNumber = 0, currentLabel = `Now`) => {
 	let response = await fetch(`/names`, {
 		method: `POST`,
-		body: clientId
+		body: targetNumber === 0 ? clientId : `${clientId}\n${targetNumber}` // Your own list needs only your id. Someone else's is asked for by their client number.
 	})
 
 	if (!response.ok) return
@@ -202,7 +205,7 @@ let loadNameHistory = async () => {
 
 		let entryDate = document.createElement(`small`)
 		entryDate.className = `entry-date`
-		entryDate.textContent = position === 0 ? `Now` : formatDate(entry.endedSeconds) // The newest entry is the name in use, so it was last used right now. Older ones show the day they were replaced.
+		entryDate.textContent = position === 0 ? currentLabel : formatDate(entry.endedSeconds) // The newest entry is the name in use, so it was last used right now (or when that person was last seen). Older ones show the day they were replaced.
 
 		nameEntry.append(entryName, entryDate)
 		nameHistory.append(nameEntry)
@@ -210,6 +213,7 @@ let loadNameHistory = async () => {
 }
 
 let openProfile = () => {
+	profileModal.classList.remove(`read-only`) // Your own window has the rename box.
 	modalBackdrop.classList.add(`open`)
 	nameInput.value = ``
 	nameInput.classList.remove(`invalid`)
@@ -221,27 +225,33 @@ let closeProfile = () => {
 	modalBackdrop.classList.remove(`open`)
 }
 
+let openNameHistory = () => {
+	let targetNumber = openCardNumber
+	let currentLabel = cardLastSeenText === `now` ? `Now` : cardLastSeenText // An offline person's current name was last used when they were last seen.
+
+	closeProfileCard() // The profile window would otherwise stay on top of the dark backdrop.
+
+	profileModal.classList.add(`read-only`) // The same window as renaming but without the box, because nobody can rename someone else.
+	modalBackdrop.classList.add(`open`)
+	loadNameHistory(targetNumber, currentLabel)
+}
+
 let renderProfileCard = (connection) => {
 	cardName.textContent = connection.name // textContent (never innerHTML) so a name can never run as code.
 	cardName.classList.toggle(`admin`, connection.isAdmin)
+	cardNumber.textContent = `#${connection.number}` // Shown in grey after the name, the way Discord shows a tag.
 	cardRole.textContent = connection.isAdmin ? `Administrator` : `Client`
 
+	cardLastSeenText = connection.isOnline ? `now` : formatIdleTime(connection.idleSeconds)
+
 	let details = [
-		{
-			label: `Client number`,
-			value: `#${connection.number}`
-		},
 		{
 			label: `First connected`,
 			value: formatDate(connection.firstSeenSeconds)
 		},
 		{
 			label: `Last seen`,
-			value: connection.isOnline ? `now` : formatIdleTime(connection.idleSeconds)
-		},
-		{
-			label: `Name changes`,
-			value: `${connection.nameChanges}`
+			value: cardLastSeenText
 		}
 	]
 
@@ -313,7 +323,7 @@ let refreshConnections = async () => {
 	for (let line of listText.split(/\r?\n/)) {
 		if (line === ``) continue
 
-		let [connectionName, isOnlineFlag, isYouFlag, lastSeenSeconds, changesLeft, role, clientNumber, firstSeenSeconds, idleSeconds, nameChanges] = line.split(`\t`)
+		let [connectionName, isOnlineFlag, isYouFlag, lastSeenSeconds, changesLeft, role, clientNumber, firstSeenSeconds, idleSeconds] = line.split(`\t`)
 
 		connections.push({
 			name: connectionName,
@@ -324,8 +334,7 @@ let refreshConnections = async () => {
 			isAdmin: role === `1`,
 			number: Number(clientNumber),
 			firstSeenSeconds: Number(firstSeenSeconds),
-			idleSeconds: Number(idleSeconds),
-			nameChanges: Number(nameChanges)
+			idleSeconds: Number(idleSeconds)
 		})
 	}
 
@@ -410,6 +419,8 @@ let refreshConnections = async () => {
 profileName.addEventListener(`click`, openProfile)
 
 appointButton.addEventListener(`click`, appointAdmin)
+
+cardName.addEventListener(`click`, openNameHistory) // Clicking the name in a profile window shows that person's names, read only.
 
 let linkCodeLabel = document.getElementById(`link-code`)
 let linkInput = document.getElementById(`link-input`)

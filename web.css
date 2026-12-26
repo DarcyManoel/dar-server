@@ -83,6 +83,15 @@ body {
 			padding: 1em;
 			width: 22em;
 
+			&.read-only >#name-input {
+				display: none;
+			}
+			&.read-only >#link-section {
+				display: none;
+			}
+			&.read-only >#name-history {
+				padding-top: 0;
+			}
 			>#name-input {
 				background: #000;
 				border: 1px solid #2a2a2a;
@@ -179,14 +188,35 @@ body {
 		&.open {
 			display: flex;
 		}
-		>#card-name {
-			color: #f1c40f;
-			font-size: 1.5rem;
-			font-weight: bold;
-			word-break: break-word;
+		>#card-heading {
+			align-items: baseline;
+			display: flex;
+			flex-wrap: wrap;
+			gap: .25em;
 
-			&.admin {
-				color: #00bfff;
+			>#card-name {
+				background: none;
+				border: 0;
+				border-radius: .5em;
+				color: #f1c40f;
+				cursor: pointer;
+				font-family: inherit;
+				font-size: 1.5rem;
+				font-weight: bold;
+				margin-left: -.35em;
+				padding: 0 .35em;
+				text-align: left;
+				word-break: break-word;
+
+				&.admin {
+					color: #00bfff;
+				}
+				&:hover {
+					background: rgba(255, 255, 255, .05);
+				}
+			}
+			>#card-number {
+				font-size: 1rem;
 			}
 		}
 		>#card-details {

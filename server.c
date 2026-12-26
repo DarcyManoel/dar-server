@@ -490,7 +490,7 @@ char *build_client_list(const char *viewer_id, unsigned int *len_out) {
 		int is_online = (now - clients[i].last_seen <= ONLINE_TIMEOUT_SECONDS); // Heard from recently means online.
 		int is_viewer = (i == find_client(viewer_id)); // 1 marks the line belonging to whoever asked, whichever of their devices it is.
 		int changes_left = is_viewer ? MAX_NAME_CHANGES - (clients[i].name_count - 1) : 0; // Only the asker is told how many name changes they have left.
-		used += (size_t)snprintf(out + used, capacity - used, "%s\t%d\t%d\t%ld\t%d\t%d\t%d\t%ld\t%ld\t%d\n", current_name(i), is_online, is_viewer, (long)clients[i].last_seen, changes_left, clients[i].role, clients[i].number, (long)clients[i].first_seen, (long)(now - clients[i].last_seen), clients[i].name_count - 1); // One line per client: name, online flag, you flag, last seen, changes left, role, client number, first seen, seconds since last seen, how many times the name changed. The idle time is counted here so the page never depends on its own clock being right. Ids are never sent out.
+		used += (size_t)snprintf(out + used, capacity - used, "%s\t%d\t%d\t%ld\t%d\t%d\t%d\t%ld\t%ld\n", current_name(i), is_online, is_viewer, (long)clients[i].last_seen, changes_left, clients[i].role, clients[i].number, (long)clients[i].first_seen, (long)(now - clients[i].last_seen)); // One line per client: name, online flag, you flag, last seen, changes left, role, client number, first seen, seconds since last seen. The idle time is counted here so the page never depends on its own clock being right. Ids are never sent out.
 	}
 	*len_out = (unsigned int)used;
 	return out; // The caller must free this once it has been sent.
@@ -828,12 +828,21 @@ int main(int argc, char *argv[]) {
 				}
 			}
 
-			// SEND A CLIENT ITS OWN NAME HISTORY (PUBLIC)
-			else if (strncmp(buffer, "POST /names ", 12) == 0) { // Check if a page wants the list of names it has had.
+			// SEND A CLIENT'S NAME HISTORY (PUBLIC, TO ANY KNOWN CLIENT)
+			else if (strncmp(buffer, "POST /names ", 12) == 0) { // Check if a page wants a list of names.
 				char client_id[33] = {0};
-				if (body_start != NULL) clean_field(client_id, body_start, sizeof(client_id)); // The body is just the client id.
-				int index = (client_id[0] != '\0') ? find_client(client_id) : -1;
-				if (index == -1) {
+				int target_number = 0; // 0 means 'my own history'.
+				if (body_start != NULL) {
+					char *split = strchr(body_start, '\n'); // The body is the asking client's id, optionally followed by a line break and the client number whose history is wanted.
+					if (split != NULL) {
+						*split = '\0'; // Cut the body in two so 'body_start' is the id and 'split + 1' is the number.
+						target_number = atoi(split + 1);
+					}
+					clean_field(client_id, body_start, sizeof(client_id));
+				}
+				int asker_index = (client_id[0] != '\0') ? find_client(client_id) : -1; // The asker must still be a known client, so strangers cannot read the history.
+				int index = (target_number != 0) ? find_client_by_number(target_number) : asker_index;
+				if (asker_index == -1 || index == -1) {
 					send_reply(client_fd, "404 Not Found", "Unknown client.");
 				} else {
 					char names_list[256]; // Six names of up to 23 bytes plus separators come to well under 200 bytes.
