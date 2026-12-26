@@ -10,6 +10,7 @@ let cardRole = document.getElementById(`card-role`)
 let cardDetails = document.getElementById(`card-details`)
 let appointButton = document.getElementById(`appoint-button`)
 let chatField = document.getElementById(`chat-field`)
+let sendButton = document.getElementById(`send-button`)
 
 let clientId = localStorage.getItem(`client-id`) || `` // Identifies this browser to the server so it is listed once, however many tabs are open.
 if (clientId === ``) {
@@ -84,6 +85,7 @@ let sendMessage = async () => {
 	})
 
 	if (response.ok) chatField.value = ``
+	updateSendButton() // The field is empty again, so the button goes away.
 	loadMessages()
 }
 
@@ -99,6 +101,23 @@ let deleteMessage = async (messageId) => {
 chatField.addEventListener(`keydown`, (event) => {
 	if (event.key === `Enter`) sendMessage() // Enter sends, like a normal chat box.
 })
+
+let updateSendButton = () => {
+	sendButton.hidden = chatField.value.trim() === `` // The button only appears once there is something to send.
+}
+
+chatField.addEventListener(`input`, updateSendButton)
+
+sendButton.addEventListener(`mousedown`, (event) => {
+	event.preventDefault() // Stops the press from pulling the cursor out of the message field.
+})
+
+sendButton.addEventListener(`click`, () => {
+	sendMessage()
+	chatField.focus() // Done straight away inside the tap, which is the only moment iOS allows it, so the keyboard stays up for the next message.
+})
+
+updateSendButton() // A browser may restore text into the field on reload, and then the button has to show.
 
 let connectionList = document.getElementById(`connection-list`)
 

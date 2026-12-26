@@ -208,9 +208,10 @@ body {
 			padding-bottom: .5em;
 
 			>#chat-input {
+				align-items: center;
 				background: #000;
 				left: .5em;
-				padding: .5em;
+				padding: .25em .5em;
 				position: absolute;
 				width: calc(100% - 2em - 2px);
 				z-index: 1;
@@ -226,7 +227,22 @@ body {
 					flex: 1;
 					font-size: 1rem;
 					outline: none;
-					padding: 1em .5em;
+					padding: .6em .5em;
+				}
+				>#send-button {
+					background: none;
+					border: 0;
+					border-radius: .5em;
+					color: #0a84ff;
+					cursor: pointer;
+					font-family: inherit;
+					font-size: 1rem;
+					font-weight: bold;
+					padding: .35em .75em;
+
+					&:hover {
+						background: #2a2a2a;
+					}
 				}
 				&:hover {
 					background: #1a1a1a;
@@ -238,7 +254,7 @@ body {
 				flex-direction: column-reverse;
 				min-height: 0;
 				overflow-y: scroll;
-				padding-bottom: 4.5em;
+				padding-bottom: 3.75em;
 				-webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 2.35em), transparent calc(100% - .5em));
 				mask-image: linear-gradient(to bottom, #000 calc(100% - 2.35em), transparent calc(100% - .5em));
 
@@ -455,13 +471,13 @@ body {
 				touch-action: pan-y;
 
 				>#chat-input {
-					bottom: .5em;
+					bottom: calc(1.5em + env(safe-area-inset-bottom, 0px));
 					left: .5em;
 					box-sizing: border-box;
 					width: calc(100% - 1em);
 				}
 				>#feed-scroll {
-					padding-bottom: 4em;
+					padding-bottom: calc(4.75em + env(safe-area-inset-bottom, 0px));
 					touch-action: pan-y;
 				}
 			}
