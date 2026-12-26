@@ -101,6 +101,40 @@ body {
 					border-color: #f23f42;
 				}
 			}
+			>#link-section {
+				display: flex;
+				flex-direction: column;
+				gap: .5em;
+				padding-top: 1em;
+
+				>button {
+					background: none;
+					border: 1px solid #2a2a2a;
+					border-radius: .5em;
+					color: lightgrey;
+					cursor: pointer;
+					font-family: inherit;
+					font-size: 1rem;
+					padding: .5em 1em;
+
+					&:hover {
+						background: #1a1a1a;
+					}
+				}
+				>#link-input {
+					background: #000;
+					border: 1px solid #2a2a2a;
+					border-radius: .5em;
+					color: lightgrey;
+					font-size: 1rem;
+					outline: none;
+					padding: .6em .5em;
+
+					&:hover {
+						background: #1a1a1a;
+					}
+				}
+			}
 			>#name-history {
 				display: flex;
 				flex-direction: column;

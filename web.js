@@ -411,6 +411,62 @@ profileName.addEventListener(`click`, openProfile)
 
 appointButton.addEventListener(`click`, appointAdmin)
 
+let linkCodeLabel = document.getElementById(`link-code`)
+let linkInput = document.getElementById(`link-input`)
+let signOutButton = document.getElementById(`signout-button`)
+let linkStatus = document.getElementById(`link-status`)
+
+let showLinkCode = async () => {
+	if (!modalBackdrop.classList.contains(`open`)) return // Only ask while your window is on screen, so a code only exists when you are looking for one.
+
+	let response = await fetch(`/linkcode`, {
+		method: `POST`,
+		body: clientId
+	})
+
+	if (response.ok) linkCodeLabel.textContent = `Link code ${await response.text()} \u00b7 changes every 2 minutes`
+}
+
+setInterval(showLinkCode, 5000) // Keeps the code on screen current.
+
+linkInput.addEventListener(`input`, async () => { // Acts on the sixth digit, because the iPhone number pad has no Enter key.
+	let code = linkInput.value.trim()
+
+	if (!/^\d{6}$/.test(code)) return
+
+	linkInput.value = ``
+
+	if (!confirm(`Join the account that made this code? This device's current name and history will be given up.`)) return
+
+	let response = await fetch(`/link`, {
+		method: `POST`,
+		body: `${clientId}\n${code}`
+	})
+
+	linkStatus.textContent = await response.text()
+
+	await refreshConnections() // Pick up the joined account's name and role.
+	loadNameHistory()
+})
+
+signOutButton.addEventListener(`click`, async () => {
+	if (!confirm(`Sign out every other device from this account?`)) return
+
+	let response = await fetch(`/signout`, {
+		method: `POST`,
+		body: clientId
+	})
+
+	linkStatus.textContent = await response.text()
+})
+
+profileName.addEventListener(`click`, () => { // Each time your window opens, the old code and message are cleared.
+	linkInput.value = ``
+	linkStatus.textContent = ``
+	linkCodeLabel.textContent = ``
+	showLinkCode()
+})
+
 profileCard.addEventListener(`click`, (event) => {
 	event.stopPropagation() // Clicks inside the window must not reach the page-wide handler that closes it.
 })

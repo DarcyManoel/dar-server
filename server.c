@@ -1,4 +1,5 @@
 // STANDARD C LIBRARIES
+#define _CRT_RAND_S // Lets Windows provide rand_s, its secure random number source. It must come before stdlib.h.
 #include <stdio.h> // Standard I/O functions.
 #include <stdlib.h> // General utilities.
 #include <string.h> // String manipulation.
@@ -49,18 +50,26 @@
 #define CLIENT_SAVE_SECONDS 30 // The client file is rewritten at most this often, so constant heartbeats do not hammer the disk.
 #define FORGET_AFTER_SECONDS (60 * 60 * 24 * 30) // A client not seen for 30 days is forgotten completely. Change the 30 to change the time.
 #define ADMINS_FILE "data/admins.txt" // The ids of clients that have unlocked the admin role, one per line.
+#define DEVICES_FILE "data/devices.txt" // Extra devices linked to an account, one per line: device id, tab, account id.
+#define LINK_CODE_SECONDS 120 // Each account's linking code changes this often. The one before it still works for one more period.
+#define LINK_CODE_ATTEMPTS 5 // Wrong guesses allowed per period, counted across everyone, before linking pauses.
 #define ROLE_USER 0 // The default role everyone starts with.
 #define ROLE_ADMIN 1 // Held by the very first client ever, and by anyone an existing admin appoints.
 
 // KNOWN CLIENT TABLE
 typedef struct {
+	time_t first_seen; // Clock time of the very first contact, or 0 when it is not known (clients saved before this was recorded).
 	time_t last_seen; // Clock time of the most recent heartbeat.
 	int number; // Permanent client number, used to build the starting name such as 'anon3'.
 	int name_count; // How many names are stored. 1 means only the starting name, the maximum is MAX_NAME_CHANGES + 1.
 	int role; // ROLE_USER or ROLE_ADMIN. It is not stored in the clients file, the admins file remembers it instead.
 	char id[33]; // Random id made by the browser.
+	unsigned int link_code; // The linking code last shown to this account. Kept in memory only.
+	unsigned int previous_link_code; // The one before it, so a code typed just as it changes still works.
+	long link_period; // Which time period 'link_code' was made in, 0 when there is no usable code.
 	char names[MAX_NAME_CHANGES + 1][MAX_NAME_LEN]; // Every name this client has had, oldest first. The last one stored is the current name.
 	int name_roles[MAX_NAME_CHANGES + 1]; // The highest role held while each name was in use, in the same order as the names. This is what colours an old name in the rename window.
+	time_t name_ended[MAX_NAME_CHANGES + 1]; // When each name stopped being used, in the same order as the names. 0 for the name in use now, and for old names whose date was never recorded.
 } client_slot;
 client_slot *clients = NULL; // The list of every known client. It starts empty and grows as needed, so there is no maximum.
 int client_count = 0; // How many clients are in the list.
@@ -106,12 +115,77 @@ void clean_field(char *dest, const char *src, size_t max_len) {
 	dest[i] = '\0'; // Cap the end of the cleaned string.
 }
 
+// LINKED DEVICE TABLE
+typedef struct {
+	char device_id[33]; // The id of a linked browser.
+	char account_id[33]; // The client record it uses.
+} device_link;
+device_link *links = NULL; // Grows as needed, like the client list.
+int link_count = 0;
+int link_capacity = 0;
+long guess_period = 0; // The time period that wrong guesses are being counted in.
+int wrong_guesses = 0;
+void save_clients(void); // Declared early because linking saves the client list before this helper is defined.
+
+// FIND DEVICE LINK HELPER
+int find_link(const char *device_id) {
+	for (int i = 0; i < link_count; i++) {
+		if (strcmp(links[i].device_id, device_id) == 0) return i;
+	}
+	return -1;
+}
+
 // FIND CLIENT HELPER
 int find_client(const char *id) {
+	int link = find_link(id);
+	if (link != -1) { // A linked device uses its account's record.
+		for (int i = 0; i < client_count; i++) {
+			if (strcmp(clients[i].id, links[link].account_id) == 0) return i;
+		}
+	} // If that account has since been forgotten, fall through and treat the device as itself.
 	for (int i = 0; i < client_count; i++) {
 		if (strcmp(clients[i].id, id) == 0) return i; // Found, so give back its position in the list.
 	}
 	return -1; // Not in the list.
+}
+
+// SAVE DEVICE LINKS HELPER
+void save_links(void) {
+	FILE *file = fopen(DEVICES_FILE, "w");
+	if (file == NULL) return;
+	for (int i = 0; i < link_count; i++) fprintf(file, "%s\t%s\n", links[i].device_id, links[i].account_id);
+	fclose(file);
+}
+
+// SET DEVICE LINK HELPER
+int set_link(const char *device_id, const char *account_id) {
+	int i = find_link(device_id);
+	if (i == -1) {
+		if (link_count == link_capacity) { // Full, so grow.
+			int new_capacity = (link_capacity == 0) ? 8 : link_capacity * 2;
+			device_link *grown = realloc(links, (size_t)new_capacity * sizeof(device_link));
+			if (grown == NULL) return 0;
+			links = grown;
+			link_capacity = new_capacity;
+		}
+		i = link_count++;
+		snprintf(links[i].device_id, sizeof(links[i].device_id), "%s", device_id);
+	}
+	snprintf(links[i].account_id, sizeof(links[i].account_id), "%s", account_id);
+	return 1;
+}
+
+// LOAD DEVICE LINKS HELPER
+void load_links(void) {
+	FILE *file = fopen(DEVICES_FILE, "r");
+	if (file == NULL) return; // Nothing has been linked yet.
+	char line[96];
+	while (fgets(line, sizeof(line), file) != NULL) {
+		char device_id[33];
+		char account_id[33];
+		if (sscanf(line, "%32[^\t]%*c%32[^\r\n]", device_id, account_id) == 2) set_link(device_id, account_id);
+	}
+	fclose(file);
 }
 
 // FIND CLIENT BY NUMBER HELPER
@@ -163,6 +237,7 @@ int record_client(const char *id) {
 	index = add_client(id, next_client_number, now); // A brand new client takes the next number.
 	if (index == -1) return -1;
 	snprintf(clients[index].names[0], MAX_NAME_LEN, "anon%d", next_client_number); // Its starting name is 'anon' plus its number.
+	clients[index].first_seen = now; // Remember when this client first appeared.
 	clients[index].name_count = 1;
 	next_client_number++;
 	clients_last_saved = 0; // Pretend the last save was long ago so the next request saves immediately.
@@ -175,6 +250,7 @@ int rename_client(int index, const char *new_name) {
 	if (clients[index].name_count - 1 >= MAX_NAME_CHANGES) return 1; // Every change has been used, so refuse. 1 means 'no changes left'.
 	if (strcmp(current_name(index), new_name) == 0) return 2; // 2 means 'that is already the name'.
 	snprintf(clients[index].names[clients[index].name_count], MAX_NAME_LEN, "%s", new_name); // The new name goes after the old ones, so the history is kept.
+	clients[index].name_ended[clients[index].name_count - 1] = time(NULL); // The name being left was last used right now.
 	clients[index].name_roles[clients[index].name_count] = clients[index].role; // The new name starts out with whatever role the client holds right now.
 	clients[index].name_count++;
 	clients_dirty = 1;
@@ -211,6 +287,101 @@ void load_admins(void) {
 	fclose(file);
 }
 
+// REWRITE ADMINS FILE HELPER
+void save_admins(void) {
+	FILE *file = fopen(ADMINS_FILE, "w");
+	if (file == NULL) return;
+	for (int i = 0; i < client_count; i++) {
+		if (clients[i].role == ROLE_ADMIN) fprintf(file, "%s\n", clients[i].id);
+	}
+	fclose(file);
+}
+
+// SECURE RANDOM NUMBER HELPER
+int secure_random(unsigned int *value) {
+	#ifdef _WIN32
+		return rand_s(value) == 0;
+	#else
+		FILE *file = fopen("/dev/urandom", "rb"); // The operating system's unpredictable byte source.
+		if (file == NULL) return 0;
+		size_t got = fread(value, sizeof(*value), 1, file);
+		fclose(file);
+		return got == 1;
+	#endif
+}
+
+// CURRENT LINK CODE HELPER
+unsigned int current_link_code(int index) {
+	long period = (long)(time(NULL) / LINK_CODE_SECONDS);
+	if (clients[index].link_period != period) { // Time for a new code.
+		unsigned int random_value = 0;
+		if (!secure_random(&random_value)) return 0;
+		clients[index].previous_link_code = (clients[index].link_period == period - 1) ? clients[index].link_code : 0; // Only a code from the period just gone is remembered.
+		clients[index].link_code = 100000 + random_value % 900000; // Always six digits.
+		clients[index].link_period = period;
+	}
+	return clients[index].link_code;
+}
+
+// JOIN AN ACCOUNT HELPER
+const char *join_account(const char *device_id, const char *code) {
+	long period = (long)(time(NULL) / LINK_CODE_SECONDS);
+	if (guess_period != period) { // A new period wipes the wrong guess count.
+		guess_period = period;
+		wrong_guesses = 0;
+	}
+	if (wrong_guesses >= LINK_CODE_ATTEMPTS) return "Too many wrong codes. Try again in a couple of minutes.";
+	unsigned int typed = (unsigned int)strtoul(code, NULL, 10);
+	int target = -1;
+	for (int i = 0; i < client_count && typed >= 100000; i++) {
+		int is_current = (clients[i].link_period == period && (typed == clients[i].link_code || typed == clients[i].previous_link_code));
+		int is_just_gone = (clients[i].link_period == period - 1 && typed == clients[i].link_code);
+		if (is_current || is_just_gone) target = i;
+	}
+	if (target == -1) {
+		wrong_guesses++;
+		return "Wrong code.";
+	}
+	char account_id[33];
+	snprintf(account_id, sizeof(account_id), "%s", clients[target].id);
+	int source = find_client(device_id);
+	if (source == target) return "This device is already on that account.";
+	if (find_link(device_id) == -1 && source != -1) { // This device has an account of its own, which is about to be given up.
+		for (int i = 0; i < link_count; i++) {
+			if (strcmp(links[i].account_id, clients[source].id) == 0) return "Sign out your other devices first."; // Otherwise they would be left pointing at nothing.
+		}
+		if (!set_link(device_id, account_id)) return "Out of memory.";
+		if (clients[source].role == ROLE_ADMIN) make_client_admin(target); // The same person owns both, so the admin role is not lost.
+		clients[target].link_period = 0; // A code works once.
+		memmove(&clients[source], &clients[source + 1], (size_t)(client_count - source - 1) * sizeof(client_slot)); // Remove the old record by closing the gap.
+		client_count--;
+		save_clients();
+		save_admins();
+	} else {
+		if (!set_link(device_id, account_id)) return "Out of memory."; // Already a linked device (or brand new), so only its link changes.
+		clients[target].link_period = 0; // A code works once.
+	}
+	save_links();
+	return NULL; // NULL means success.
+}
+
+// SIGN OUT EVERY OTHER DEVICE HELPER
+void keep_only_device(int index, const char *device_id) {
+	char old_id[33];
+	snprintf(old_id, sizeof(old_id), "%s", clients[index].id);
+	int kept = 0;
+	for (int i = 0; i < link_count; i++) {
+		if (strcmp(links[i].account_id, old_id) == 0 || strcmp(links[i].device_id, device_id) == 0) continue; // Drop every link to this account.
+		links[kept++] = links[i];
+	}
+	link_count = kept;
+	snprintf(clients[index].id, sizeof(clients[index].id), "%s", device_id); // The account now belongs to this device's id, so even the original device loses access.
+	clients[index].link_period = 0; // A code seen by a lost device must not survive.
+	save_links();
+	save_clients();
+	save_admins();
+}
+
 // FORGET OLD CLIENTS HELPER
 void forget_old_clients(void) {
 	static time_t last_checked = 0; // Remembers when this last ran. 'static' keeps the value between calls.
@@ -234,11 +405,11 @@ void forget_old_clients(void) {
 void save_clients(void) {
 	FILE *file = fopen(CLIENTS_TEMP_FILE, "w"); // Write a fresh copy to a scratch file first.
 	if (file == NULL) return;
-	fprintf(file, "v2\t%d\n", next_client_number); // The first line says this file stores a role with every name ('v2'), then gives the number the next new client will get.
+	fprintf(file, "v3\t%d\n", next_client_number); // The first line says this file stores a first seen time per client and a role and end date per name ('v3'), then gives the number the next new client will get.
 	for (int i = 0; i < client_count; i++) {
-		fprintf(file, "%s\t%d\t%ld", clients[i].id, clients[i].number, (long)clients[i].last_seen); // id, client number, last seen unix time.
+		fprintf(file, "%s\t%d\t%ld\t%ld", clients[i].id, clients[i].number, (long)clients[i].first_seen, (long)clients[i].last_seen); // id, client number, first seen unix time, last seen unix time.
 		for (int n = 0; n < clients[i].name_count; n++) {
-			fprintf(file, "\t%s\t%d", clients[i].names[n], clients[i].name_roles[n]); // Then every name this client has had, oldest first, each followed by the highest role held under it.
+			fprintf(file, "\t%s\t%d\t%ld", clients[i].names[n], clients[i].name_roles[n], (long)clients[i].name_ended[n]); // Then every name this client has had, oldest first, each followed by the highest role held under it and the time it stopped being used.
 		}
 		fputc('\n', file);
 	}
@@ -262,8 +433,11 @@ void load_clients(void) {
 	if (file == NULL) return; // No file yet means nobody has connected before.
 	char line[512]; // Holds one saved client line at a time. The longest possible line is about 210 bytes.
 	int file_version = 1; // Files written before name roles were stored have no version marker, so they count as version 1.
-	if (fgets(line, sizeof(line), file) != NULL) { // The first line is the next client number, marked 'v2' when each name is followed by its role.
-		if (strncmp(line, "v2\t", 3) == 0) {
+	if (fgets(line, sizeof(line), file) != NULL) { // The first line is the next client number, marked 'v2' or 'v3' when newer details are stored.
+		if (strncmp(line, "v3\t", 3) == 0) {
+			file_version = 3;
+			next_client_number = atoi(line + 3);
+		} else if (strncmp(line, "v2\t", 3) == 0) {
 			file_version = 2;
 			next_client_number = atoi(line + 3);
 		} else {
@@ -275,18 +449,24 @@ void load_clients(void) {
 		line[strcspn(line, "\r\n")] = '\0'; // Strip the trailing line break.
 		char *id = strtok(line, "\t"); // strtok cuts the line at each tab, one piece per call.
 		char *number_text = strtok(NULL, "\t");
+		char *first_seen_text = (file_version >= 3) ? strtok(NULL, "\t") : NULL; // Only version 3 files record when a client first appeared.
 		char *last_seen_text = strtok(NULL, "\t");
 		char *name = strtok(NULL, "\t"); // The first stored name.
-		if (id == NULL || number_text == NULL || last_seen_text == NULL || name == NULL) continue; // Skip damaged lines.
+		if (id == NULL || number_text == NULL || (file_version >= 3 && first_seen_text == NULL) || last_seen_text == NULL || name == NULL) continue; // Skip damaged lines.
 		int index = add_client(id, atoi(number_text), (time_t)atol(last_seen_text));
 		if (index == -1) continue;
+		if (first_seen_text != NULL) clients[index].first_seen = (time_t)atol(first_seen_text); // Older files leave it at 0, which means unknown.
 		while (name != NULL && clients[index].name_count <= MAX_NAME_CHANGES) { // Every remaining piece is another name, up to the limit. Version 2 follows each name with its role.
 			int slot = clients[index].name_count; // Where this name goes in the history.
 			snprintf(clients[index].names[slot], MAX_NAME_LEN, "%s", name);
 			clients[index].name_count++;
-			if (file_version == 2) {
+			if (file_version >= 2) {
 				char *role_text = strtok(NULL, "\t");
 				clients[index].name_roles[slot] = (role_text != NULL && atoi(role_text) == ROLE_ADMIN) ? ROLE_ADMIN : ROLE_USER; // Anything unreadable counts as a normal client.
+			}
+			if (file_version >= 3) {
+				char *ended_text = strtok(NULL, "\t");
+				if (ended_text != NULL) clients[index].name_ended[slot] = (time_t)atol(ended_text); // 0 stays for the name in use and for anything unreadable.
 			}
 			name = strtok(NULL, "\t");
 		}
@@ -297,7 +477,7 @@ void load_clients(void) {
 
 // BUILD CLIENT LIST HELPER
 char *build_client_list(const char *viewer_id, unsigned int *len_out) {
-	size_t capacity = (size_t)client_count * (MAX_NAME_LEN + 64) + 1; // Every line is far shorter than name length plus 64, so this always fits. It is sized from the client count, so it has no maximum either.
+	size_t capacity = (size_t)client_count * (MAX_NAME_LEN + 128) + 1; // Even with every number at its longest a line is shorter than name length plus 128, so this always fits. It is sized from the client count, so it has no maximum either.
 	char *out = malloc(capacity);
 	if (out == NULL) {
 		*len_out = 0;
@@ -308,9 +488,9 @@ char *build_client_list(const char *viewer_id, unsigned int *len_out) {
 	out[0] = '\0'; // Start with an empty list.
 	for (int i = 0; i < client_count; i++) {
 		int is_online = (now - clients[i].last_seen <= ONLINE_TIMEOUT_SECONDS); // Heard from recently means online.
-		int is_viewer = (strcmp(clients[i].id, viewer_id) == 0); // 1 marks the line belonging to whoever asked, so the page can add '(you)'.
+		int is_viewer = (i == find_client(viewer_id)); // 1 marks the line belonging to whoever asked, whichever of their devices it is.
 		int changes_left = is_viewer ? MAX_NAME_CHANGES - (clients[i].name_count - 1) : 0; // Only the asker is told how many name changes they have left.
-		used += (size_t)snprintf(out + used, capacity - used, "%s\t%d\t%d\t%ld\t%d\t%d\t%d\n", current_name(i), is_online, is_viewer, (long)clients[i].last_seen, changes_left, clients[i].role, clients[i].number); // One line per client: name, online flag, you flag, last seen, changes left, role, client number. The number is public and is how an admin points at someone to appoint. Ids are never sent out.
+		used += (size_t)snprintf(out + used, capacity - used, "%s\t%d\t%d\t%ld\t%d\t%d\t%d\t%ld\t%ld\t%d\n", current_name(i), is_online, is_viewer, (long)clients[i].last_seen, changes_left, clients[i].role, clients[i].number, (long)clients[i].first_seen, (long)(now - clients[i].last_seen), clients[i].name_count - 1); // One line per client: name, online flag, you flag, last seen, changes left, role, client number, first seen, seconds since last seen, how many times the name changed. The idle time is counted here so the page never depends on its own clock being right. Ids are never sent out.
 	}
 	*len_out = (unsigned int)used;
 	return out; // The caller must free this once it has been sent.
@@ -448,6 +628,7 @@ int main(int argc, char *argv[]) {
 	// LOAD EVERY CLIENT SEEN IN EARLIER RUNS
 	load_clients(); // They all show as offline until their page sends its next heartbeat. Any older than the forget limit are dropped by the first clean-up.
 	load_admins(); // Must come after the clients are loaded, because it hands the admin role to clients already in the list.
+	load_links(); // Which extra devices belong to which account.
 
 	listen(server_fd, 5); // Switches the socket into 'waiting for visitors' mode with a queue of 5.
 	printf("=== SERVER ONLINE (Port %d) ===\n", PORT);
@@ -659,9 +840,59 @@ int main(int argc, char *argv[]) {
 					size_t used = 0;
 					names_list[0] = '\0';
 					for (int n = 0; n < clients[index].name_count; n++) {
-						used += (size_t)snprintf(names_list + used, sizeof(names_list) - used, "%s\t%d\n", clients[index].names[n], clients[index].name_roles[n]); // One line per name, oldest first: the name, then the highest role held under it.
+						used += (size_t)snprintf(names_list + used, sizeof(names_list) - used, "%s\t%d\t%ld\n", clients[index].names[n], clients[index].name_roles[n], (long)clients[index].name_ended[n]); // One line per name, oldest first: the name, the highest role held under it, then when it stopped being used (0 for the name in use).
 					}
 					send_reply(client_fd, "200 OK", names_list);
+				}
+			}
+
+			// SEND YOUR OWN CURRENT LINKING CODE
+			else if (strncmp(buffer, "POST /linkcode ", 15) == 0) { // Check if a page wants the code to show in its owner's window.
+				char client_id[33] = {0};
+				if (body_start != NULL) clean_field(client_id, body_start, sizeof(client_id));
+				int index = (client_id[0] != '\0') ? find_client(client_id) : -1;
+				unsigned int code = (index != -1) ? current_link_code(index) : 0;
+				if (code == 0) {
+					send_reply(client_fd, "400 Bad Request", "Could not make a code.");
+				} else {
+					char code_text[16];
+					snprintf(code_text, sizeof(code_text), "%u", code);
+					send_reply(client_fd, "200 OK", code_text);
+				}
+			}
+
+			// USE A LINKING CODE
+			else if (strncmp(buffer, "POST /link ", 11) == 0) { // Check if a device is trying to join an account.
+				char client_id[33] = {0};
+				char code[7] = {0};
+				if (body_start != NULL) {
+					char *split = strchr(body_start, '\n'); // The body is this device's id, a line break, then the code.
+					if (split != NULL) {
+						*split = '\0';
+						clean_field(client_id, body_start, sizeof(client_id));
+						clean_field(code, split + 1, sizeof(code));
+					}
+				}
+				const char *problem = (client_id[0] == '\0') ? "Missing client id." : join_account(client_id, code);
+				if (problem == NULL) {
+					printf("[LINK] A device was linked to %s.\n\n", current_name(find_client(client_id)));
+					fflush(stdout);
+					send_reply(client_fd, "200 OK", "Device linked.");
+				} else {
+					send_reply(client_fd, "400 Bad Request", problem);
+				}
+			}
+
+			// SIGN OUT OTHER DEVICES
+			else if (strncmp(buffer, "POST /signout ", 14) == 0) { // Check if a device wants to be the only one on its account.
+				char client_id[33] = {0};
+				if (body_start != NULL) clean_field(client_id, body_start, sizeof(client_id));
+				int index = (client_id[0] != '\0') ? find_client(client_id) : -1;
+				if (index == -1) {
+					send_reply(client_fd, "404 Not Found", "Unknown client.");
+				} else {
+					keep_only_device(index, client_id);
+					send_reply(client_fd, "200 OK", "Other devices signed out.");
 				}
 			}
 
