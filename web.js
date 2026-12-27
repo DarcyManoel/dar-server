@@ -47,14 +47,33 @@ let loadMessages = async () => {
 		messageRow.className = `chat-message`
 
 		let timestampLabel = document.createElement(`small`)
-		timestampLabel.textContent = new Date(Number(timestampSeconds) * 1000).toLocaleString(undefined, {
-			year: 'numeric',
-			month: 'numeric',
-			day: 'numeric',
-			hour: 'numeric',
-			minute: '2-digit',
-			hour12: true
-		});
+		let sentDate = new Date(Number(timestampSeconds) * 1000)
+
+		let yesterdayDate = new Date()
+		yesterdayDate.setDate(yesterdayDate.getDate() - 1) // Stepping back a calendar day, not 24 hours, stays right across daylight saving changes.
+
+		if (sentDate.toDateString() === new Date().toDateString()) {
+			timestampLabel.textContent = sentDate.toLocaleTimeString(undefined, {
+				hour: `numeric`,
+				minute: `2-digit`,
+				hour12: true
+			})
+		} else if (sentDate.toDateString() === yesterdayDate.toDateString()) {
+			timestampLabel.textContent = `Yesterday at ${sentDate.toLocaleTimeString(undefined, {
+				hour: `numeric`,
+				minute: `2-digit`,
+				hour12: true
+			})}`
+		} else {
+			timestampLabel.textContent = sentDate.toLocaleString(undefined, {
+				year: `numeric`,
+				month: `numeric`,
+				day: `numeric`,
+				hour: `numeric`,
+				minute: `2-digit`,
+				hour12: true
+			})
+		}
 
 		let nameLabel = document.createElement(`strong`)
 		nameLabel.textContent = connectionsByNumber.get(Number(authorNumber))?.name ?? authorName // The author's current name, or the saved one if the server no longer knows them. textContent (never innerHTML) so it can never run as code.
