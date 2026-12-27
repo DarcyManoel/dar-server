@@ -256,6 +256,96 @@ body {
 
 		>#rooms {
 			flex: 1;
+			overflow-y: auto;
+			padding: .5em 1em;
+
+			>#room-heading {
+				align-items: center;
+				display: flex;
+				justify-content: space-between;
+
+				>#add-room-button {
+					background: none;
+					border: 0;
+					color: lightgrey;
+					cursor: pointer;
+					font-size: 1.25rem;
+				}
+			}
+			>#room-list {
+				display: flex;
+				flex-direction: column;
+				gap: .25em;
+				padding-top: .5em;
+
+				>.room {
+					align-items: center;
+					border-radius: .5em;
+					display: flex;
+
+					&.current {
+						background: #1a1a1a;
+					}
+					&.unread {
+						>.room-name {
+							color: #fff;
+							font-weight: bold;
+
+							&:after {
+								background: #fff;
+								border-radius: 50%;
+								content: '';
+								display: inline-block;
+								height: .5em;
+								margin-left: .5em;
+								width: .5em;
+							}
+						}
+					}
+					&:hover {
+						background: rgba(255, 255, 255, .05);
+					}
+					>.room-name {
+						background: none;
+						border: 0;
+						color: darkgray;
+						cursor: pointer;
+						flex: 1;
+						font-family: inherit;
+						font-size: 1rem;
+						min-width: 0;
+						padding: .4em .5em;
+						text-align: left;
+						word-break: break-word;
+					}
+					>.room-menu-button {
+						background: none;
+						border: 0;
+						color: darkgray;
+						cursor: pointer;
+						padding: .4em .5em;
+					}
+				}
+				>.room-menu {
+					display: flex;
+					flex-wrap: wrap;
+					gap: .25em;
+
+					>button {
+						background: none;
+						border: 1px solid #2a2a2a;
+						border-radius: .5em;
+						color: lightgrey;
+						cursor: pointer;
+						font-family: inherit;
+						padding: .3em .6em;
+
+						&:hover {
+							background: #1a1a1a;
+						}
+					}
+				}
+			}
 		}
 		>#feed-wrapper {
 			background: #0a0a0a;

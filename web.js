@@ -16,6 +16,13 @@ let sendButton = document.getElementById(`send-button`)
 let attachButton = document.getElementById(`attach-button`)
 let fileInput = document.getElementById(`file-input`)
 let pendingFileButton = document.getElementById(`pending-file`)
+let roomList = document.getElementById(`room-list`)
+let addRoomButton = document.getElementById(`add-room-button`)
+
+let currentRoomId = localStorage.getItem(`current-room`) || `1`
+let openRoomMenuId = `` // The room whose admin buttons are showing.
+let lastRoomListKey = ``
+let myClientNumber = 0 // So your own messages never mark a room as unread.
 
 let maximumUploadBytes = 10 * 1024 * 1024 // The server enforces the same limit.
 let pendingFile = null // The file waiting to be sent with the next message.
@@ -40,10 +47,26 @@ let loadMessages = async () => {
 	let response = await fetch(`/messages`)
 	let historyText = await response.text()
 
+	let roomResponse = await fetch(`/rooms`)
+	let roomRecords = (await roomResponse.text()).split(`\n`).filter((line) => line !== ``).map((line) => {
+		let [id, name] = line.split(`\t`)
+		return {
+			id: id,
+			name: name
+		}
+	})
+	if (roomRecords.length === 0) return
+
+	if (!roomRecords.some((room) => room.id === currentRoomId)) currentRoomId = roomRecords[0].id // The room was deleted.
+
+	let messageLines = historyText.split(/\r?\n/).filter((line) => line !== ``)
+	drawRooms(roomRecords, findUnreadRooms(messageLines))
+
 	let wasAtBottom = chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 20 // Only jump to the newest message if the reader was already at the bottom, so polling never pulls them away from older messages.
 
 	let drawnKey = JSON.stringify([
 		historyText,
+		currentRoomId,
 		isAdmin,
 		new Date().toDateString(),
 		Array.from(connectionsByNumber.values(), (connection) => [connection.number, connection.name])
@@ -57,8 +80,8 @@ let loadMessages = async () => {
 	let previousHeading = `` // Who the message above was from, to decide whether this one can sit under the same name.
 	let previousSeconds = 0
 
-	for (let line of historyText.split(/\r?\n/)) {
-		if (line === ``) continue
+	for (let line of messageLines) {
+		if (readRoomId(line) !== currentRoomId) continue
 
 		let [messageId, timestampSeconds, authorName, messageText, authorRole = `0`, authorNumber = `0`, storedFileName = ``, originalFileName = ``] = line.split(`\t`) // Older messages have no role or number field, so they default to a normal user and an unknown author. The text never contains a tab because the server swaps those for spaces.
 
@@ -179,6 +202,125 @@ let loadMessages = async () => {
 	if (wasAtBottom) chatLog.scrollTop = chatLog.scrollHeight
 }
 
+let readRoomId = (line) => line.split(`\t`)[8] || `1` // Messages from before rooms belong to the first one.
+
+let findUnreadRooms = (messageLines) => {
+	let storedText = localStorage.getItem(`room-read`)
+	let lastReadIds = JSON.parse(storedText || `{}`)
+	let unreadRoomIds = new Set()
+
+	for (let line of messageLines) {
+		let fields = line.split(`\t`)
+		let messageId = Number(fields[0])
+		let roomId = readRoomId(line)
+
+		let isSeen = storedText === null || (roomId === currentRoomId && document.visibilityState !== `hidden`) // On the first visit, existing history counts as read.
+		if (isSeen) {
+			lastReadIds[roomId] = Math.max(lastReadIds[roomId] || 0, messageId)
+		} else if (messageId > (lastReadIds[roomId] || 0) && Number(fields[5]) !== myClientNumber) {
+			unreadRoomIds.add(roomId)
+		}
+	}
+
+	localStorage.setItem(`room-read`, JSON.stringify(lastReadIds))
+	return unreadRoomIds
+}
+
+let selectRoom = (roomId) => {
+	currentRoomId = roomId
+	openRoomMenuId = ``
+	localStorage.setItem(`current-room`, roomId)
+	document.getElementById(`feed-scroll`).scrollTop = 0 // The list is bottom-anchored, so 0 is the newest message.
+	showPanel(`center`) // On a phone, choosing a room closes the list.
+	loadMessages()
+}
+
+let changeRooms = async (action, roomId, roomName) => {
+	let response = await fetch(`/rooms`, {
+		method: `POST`,
+		body: `${clientId}\n${action}\n${roomId}\n${roomName}`
+	})
+
+	if (!response.ok) {
+		alert(await response.text())
+	} else if (action === `create`) {
+		selectRoom(await response.text())
+		return
+	}
+
+	loadMessages()
+}
+
+let createRoomAction = (label, runAction) => {
+	let actionButton = document.createElement(`button`)
+	actionButton.textContent = label
+	actionButton.addEventListener(`click`, runAction)
+	return actionButton
+}
+
+let drawRooms = (roomRecords, unreadRoomIds) => {
+	let currentRoom = roomRecords.find((room) => room.id === currentRoomId)
+	chatField.placeholder = `Message #${currentRoom.name}`
+	addRoomButton.hidden = !isAdmin
+
+	let roomListKey = JSON.stringify([
+		roomRecords,
+		Array.from(unreadRoomIds),
+		currentRoomId,
+		openRoomMenuId,
+		isAdmin
+	])
+	if (roomListKey === lastRoomListKey) return
+	lastRoomListKey = roomListKey
+
+	roomList.replaceChildren()
+
+	roomRecords.forEach((room, index) => {
+		let roomRow = document.createElement(`div`)
+		roomRow.className = `room`
+		if (room.id === currentRoomId) roomRow.classList.add(`current`)
+		if (unreadRoomIds.has(room.id)) roomRow.classList.add(`unread`)
+
+		let nameButton = createRoomAction(`# ${room.name}`, () => selectRoom(room.id))
+		nameButton.className = `room-name`
+		roomRow.append(nameButton)
+		roomList.append(roomRow)
+
+		if (!isAdmin) return
+
+		let menuButton = createRoomAction(`\u22ef`, () => {
+			openRoomMenuId = openRoomMenuId === room.id ? `` : room.id
+			loadMessages()
+		})
+		menuButton.className = `room-menu-button`
+		roomRow.append(menuButton)
+
+		if (openRoomMenuId !== room.id) return
+
+		let menu = document.createElement(`div`)
+		menu.className = `room-menu`
+
+		menu.append(createRoomAction(`Rename`, () => {
+			let newName = prompt(`New room name`, room.name)?.trim()
+			if (newName) changeRooms(`rename`, room.id, newName)
+		}))
+		if (index > 0) menu.append(createRoomAction(`Move up`, () => changeRooms(`up`, room.id, ``)))
+		if (index < roomRecords.length - 1) menu.append(createRoomAction(`Move down`, () => changeRooms(`down`, room.id, ``)))
+		if (roomRecords.length > 1) {
+			menu.append(createRoomAction(`Delete`, () => {
+				if (confirm(`Delete #${room.name} and all of its messages and files?`)) changeRooms(`delete`, room.id, ``)
+			}))
+		}
+
+		roomList.append(menu)
+	})
+}
+
+addRoomButton.addEventListener(`click`, () => {
+	let roomName = prompt(`New room name`)?.trim()
+	if (roomName) changeRooms(`create`, 0, roomName)
+})
+
 let createVideo = (address) => {
 	let video = document.createElement(`video`)
 	video.controls = true
@@ -262,7 +404,7 @@ let uploadPendingFile = async (messageText) => {
 	isUploading = true
 	pendingFileButton.textContent = `Uploading\u2026`
 
-	let query = `client=${clientId}&name=${encodeURIComponent(pendingFile.name)}&text=${encodeURIComponent(messageText)}`
+	let query = `client=${clientId}&room=${currentRoomId}&name=${encodeURIComponent(pendingFile.name)}&text=${encodeURIComponent(messageText)}`
 	let response = null
 	try {
 		response = await fetch(`/upload?${query}`, {
@@ -293,7 +435,7 @@ let sendMessage = async () => {
 
 	let response = await fetch(`/send`, {
 		method: `POST`,
-		body: `${clientId}\n${messageText}` // The server splits this at the first line break into client id and message, then looks up your name itself.
+		body: `${clientId}\n${currentRoomId}\n${messageText}` // The server splits this at the first two line breaks into client id, room and message, then looks up your name itself.
 	})
 
 	if (response.ok) chatField.value = ``
@@ -577,6 +719,7 @@ let refreshConnections = async () => {
 	})) // Every group is sorted by name alone, with digits compared as numbers so anon2 comes before anon10, and never by last seen because that would reshuffle the rows on every heartbeat.
 
 	connectionsByNumber = new Map(connections.map((connection) => [connection.number, connection]))
+	myClientNumber = connections.find((connection) => connection.isYou)?.number ?? 0
 
 	connectionList.replaceChildren() // Clear the old rows before redrawing the whole list.
 

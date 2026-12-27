@@ -45,6 +45,10 @@
 #define UPLOAD_TIME_LIMIT_SECONDS 60 // A slower upload is abandoned, because everyone else waits while it runs.
 #define SOCKET_TIMEOUT_SECONDS 10 // A connection that goes silent this long is dropped so it cannot freeze the server.
 #define VIDEO_CHUNK_BYTES (1024 * 1024) // Most sent for an open-ended video request, so one viewer cannot hold up the server for long.
+#define ROOMS_FILE "data/rooms.txt" // The next room id on the first line, then one room per line in display order: id, name.
+#define NEXT_ID_FILE "data/next_id.txt" // The lowest id the next message may use, so ids are never reused after deleting.
+#define MAX_ROOMS 50
+#define MAX_ROOM_NAME_LEN 33 // Longest room name in bytes (including the end marker).
 #define MAX_FILE_NAME_LEN 100 // Longest original file name kept, in bytes (including the end marker).
 #define CHAT_FILE "data/chat.txt" // Where every chat message is stored, one per line.
 #define CHAT_TEMP_FILE "data/chat.tmp" // Scratch file used while deleting a message.
@@ -507,29 +511,95 @@ char *build_client_list(const char *viewer_id, unsigned int *len_out) {
 int get_next_chat_id(void) {
 	int highest_id = 0; // Tracks the largest id seen so far.
 	FILE *file = fopen(CHAT_FILE, "r"); // Open the chat history for reading.
-	if (file == NULL) return 1; // No file yet means this is the very first message.
 	char line[1024]; // Holds one stored message line at a time.
-	while (fgets(line, sizeof(line), file) != NULL) {
+	while (file != NULL && fgets(line, sizeof(line), file) != NULL) {
 		int id = atoi(line); // atoi stops at the first tab, so this reads just the id at the start of the line.
 		if (id > highest_id) highest_id = id;
 	}
+	if (file != NULL) fclose(file);
+
+	int next_id = highest_id + 1;
+	FILE *counter = fopen(NEXT_ID_FILE, "r");
+	if (counter != NULL) {
+		int stored_id = 0;
+		if (fscanf(counter, "%d", &stored_id) == 1 && stored_id > next_id) next_id = stored_id; // Unread dots rely on ids only going up.
+		fclose(counter);
+	}
+	counter = fopen(NEXT_ID_FILE, "w");
+	if (counter != NULL) {
+		fprintf(counter, "%d\n", next_id + 1);
+		fclose(counter);
+	}
+	return next_id;
+}
+
+// ROOM LIST
+typedef struct {
+	int id; // Permanent, so renaming or moving a room never mixes up its messages.
+	char name[MAX_ROOM_NAME_LEN];
+} room_entry;
+room_entry rooms[MAX_ROOMS];
+int room_count = 0;
+int next_room_id = 1;
+
+int find_room(int id) {
+	for (int i = 0; i < room_count; i++) if (rooms[i].id == id) return i;
+	return -1;
+}
+
+void save_rooms(void) {
+	FILE *file = fopen(ROOMS_FILE, "w");
+	if (file == NULL) return;
+	fprintf(file, "%d\n", next_room_id);
+	for (int i = 0; i < room_count; i++) fprintf(file, "%d\t%s\n", rooms[i].id, rooms[i].name);
 	fclose(file);
-	return highest_id + 1; // Using highest + 1 (not a line count) keeps ids unique even after deletions.
+}
+
+void load_rooms(void) {
+	FILE *file = fopen(ROOMS_FILE, "r");
+	if (file != NULL) {
+		char line[128];
+		if (fgets(line, sizeof(line), file) != NULL) next_room_id = atoi(line);
+		while (room_count < MAX_ROOMS && fgets(line, sizeof(line), file) != NULL) {
+			char *tab = strchr(line, '\t');
+			if (tab == NULL) continue;
+			line[strcspn(line, "\r\n")] = '\0';
+			rooms[room_count].id = atoi(line);
+			snprintf(rooms[room_count].name, MAX_ROOM_NAME_LEN, "%s", tab + 1);
+			room_count++;
+		}
+		fclose(file);
+	}
+	if (room_count == 0) { // First run with rooms. Older messages have no room number and count as room 1.
+		rooms[0].id = 1;
+		snprintf(rooms[0].name, MAX_ROOM_NAME_LEN, "general");
+		room_count = 1;
+		next_room_id = 2;
+		save_rooms();
+	}
+}
+
+int message_room(const char *line) {
+	for (int tabs = 0; tabs < 8 && line != NULL; tabs++) { // The room id is the ninth field.
+		line = strchr(line, '\t');
+		if (line != NULL) line++;
+	}
+	return line == NULL ? 1 : atoi(line); // Messages from before rooms belong to the first one.
 }
 
 // ADD MESSAGE HELPER
-void append_chat_message(const char *name, const char *text, int role, int number) {
+void append_chat_message(const char *name, const char *text, int role, int number, int room_id) {
 	FILE *file = fopen(CHAT_FILE, "a"); // 'a' adds to the end and creates the file if missing.
 	if (file == NULL) return;
-	fprintf(file, "%d\t%ld\t%s\t%s\t%d\t%d\n", get_next_chat_id(), (long)time(NULL), name, text, role, number); // id, unix time, name, text, the author's role at the time, the author's client number. Newer fields go last so older lines without them still read correctly.
+	fprintf(file, "%d\t%ld\t%s\t%s\t%d\t%d\t\t\t%d\n", get_next_chat_id(), (long)time(NULL), name, text, role, number, room_id); // id, unix time, name, text, the author's role at the time, the author's client number. Newer fields go last so older lines without them still read correctly.
 	fclose(file);
 }
 
 // ADD A MESSAGE THAT CARRIES A FILE
-void append_chat_file_message(const char *name, const char *text, int role, int number, const char *stored_name, const char *file_name) {
+void append_chat_file_message(const char *name, const char *text, int role, int number, const char *stored_name, const char *file_name, int room_id) {
 	FILE *file = fopen(CHAT_FILE, "a");
 	if (file == NULL) return;
-	fprintf(file, "%d\t%ld\t%s\t%s\t%d\t%d\t%s\t%s\n", get_next_chat_id(), (long)time(NULL), name, text, role, number, stored_name, file_name); // The usual fields, then the stored file name and the original one.
+	fprintf(file, "%d\t%ld\t%s\t%s\t%d\t%d\t%s\t%s\t%d\n", get_next_chat_id(), (long)time(NULL), name, text, role, number, stored_name, file_name, room_id); // The usual fields, then the stored file name and the original one.
 	fclose(file);
 }
 
@@ -580,9 +650,12 @@ void receive_upload(socket_t client, const char *request, const char *body, int 
 	read_query_value(request, "client", client_id, sizeof(client_id));
 	read_query_value(request, "name", file_name, sizeof(file_name));
 	read_query_value(request, "text", text, sizeof(text));
+	char room_text[12];
+	read_query_value(request, "room", room_text, sizeof(room_text));
+	int room_id = atoi(room_text);
 
-	if (client_id[0] == '\0' || file_name[0] == '\0' || content_length <= 0 || content_length > MAX_UPLOAD_BYTES) {
-		send_reply(client, "400 Bad Request", "Missing details, or the file is empty or over 10 MB.");
+	if (client_id[0] == '\0' || file_name[0] == '\0' || content_length <= 0 || content_length > MAX_UPLOAD_BYTES || find_room(room_id) == -1) {
+		send_reply(client, "400 Bad Request", "Missing details or room, or the file is empty or over 10 MB.");
 		return;
 	}
 
@@ -629,7 +702,7 @@ void receive_upload(socket_t client, const char *request, const char *body, int 
 		send_reply(client, "400 Bad Request", "Upload failed.");
 		return;
 	}
-	append_chat_file_message(current_name(index), text, clients[index].role, clients[index].number, stored_name, file_name);
+	append_chat_file_message(current_name(index), text, clients[index].role, clients[index].number, stored_name, file_name, room_id);
 	printf("[FILE] %s uploaded %s\n", current_name(index), file_name);
 	fflush(stdout);
 	send_reply(client, "200 OK", "Sent.");
@@ -724,8 +797,10 @@ void remove_message_file(const char *line) {
 		if (line != NULL) line++;
 	}
 	if (line == NULL) return; // An ordinary message.
+	int length = (int)strcspn(line, "\t\n");
+	if (length == 0) return; // No file. Removing the bare path would target the uploads folder itself.
 	char path[64];
-	snprintf(path, sizeof(path), "%s/%.*s", UPLOAD_DIR, (int)strcspn(line, "\t\n"), line);
+	snprintf(path, sizeof(path), "%s/%.*s", UPLOAD_DIR, length, line);
 	remove(path);
 }
 
@@ -753,6 +828,91 @@ int delete_chat_message(int target_id) {
 	remove(CHAT_FILE); // Windows will not rename over an existing file, so delete the old one first.
 	rename(CHAT_TEMP_FILE, CHAT_FILE); // The scratch file becomes the real history.
 	return found;
+}
+
+// REMOVE EVERY MESSAGE IN A ROOM
+void delete_room_messages(int room_id) {
+	FILE *source = fopen(CHAT_FILE, "r");
+	if (source == NULL) return;
+	FILE *temp = fopen(CHAT_TEMP_FILE, "w");
+	if (temp == NULL) {
+		fclose(source);
+		return;
+	}
+	get_next_chat_id(); // Record the highest id before any messages disappear.
+	char line[1024];
+	while (fgets(line, sizeof(line), source) != NULL) {
+		if (message_room(line) == room_id) remove_message_file(line);
+		else fputs(line, temp);
+	}
+	fclose(source);
+	fclose(temp);
+	remove(CHAT_FILE);
+	rename(CHAT_TEMP_FILE, CHAT_FILE);
+}
+
+// SEND THE ROOM LIST
+void send_room_list(socket_t client) {
+	char list[MAX_ROOMS * 48];
+	size_t used = 0;
+	for (int i = 0; i < room_count; i++) used += (size_t)snprintf(list + used, sizeof(list) - used, "%d\t%s\n", rooms[i].id, rooms[i].name);
+	send_asset(client, "text/plain; charset=utf-8", (const unsigned char *)list, (unsigned int)used);
+}
+
+// CREATE, RENAME, MOVE OR DELETE A ROOM
+void change_rooms(socket_t client, char *body) {
+	char *parts[4] = { body, NULL, NULL, NULL }; // Client id, action, room id, name.
+	for (int i = 1; i < 4 && parts[i - 1] != NULL; i++) {
+		char *split = strchr(parts[i - 1], '\n');
+		if (split != NULL) {
+			*split = '\0';
+			parts[i] = split + 1;
+		}
+	}
+	if (parts[3] == NULL) {
+		send_reply(client, "400 Bad Request", "Incomplete request.");
+		return;
+	}
+	int asker = find_client(parts[0]);
+	if (asker == -1 || clients[asker].role != ROLE_ADMIN) {
+		send_reply(client, "403 Forbidden", "Forbidden: admins only.");
+		return;
+	}
+	const char *action = parts[1];
+	int index = find_room(atoi(parts[2]));
+	char name[MAX_ROOM_NAME_LEN];
+	clean_field(name, parts[3], sizeof(name));
+	size_t length = strlen(name);
+	if (length < strlen(parts[3])) { // Cut short, so drop any half of a multi-byte character.
+		while (length > 0 && ((unsigned char)parts[3][length] & 0xC0) == 0x80) length--;
+		name[length] = '\0';
+	}
+	char reply[16] = "0";
+
+	if (strcmp(action, "create") == 0 && name[0] != '\0' && room_count < MAX_ROOMS) {
+		rooms[room_count].id = next_room_id++;
+		snprintf(rooms[room_count].name, MAX_ROOM_NAME_LEN, "%s", name);
+		snprintf(reply, sizeof(reply), "%d", rooms[room_count].id);
+		room_count++;
+	} else if (strcmp(action, "rename") == 0 && index != -1 && name[0] != '\0') {
+		snprintf(rooms[index].name, MAX_ROOM_NAME_LEN, "%s", name);
+	} else if ((strcmp(action, "up") == 0 && index > 0) || (strcmp(action, "down") == 0 && index != -1 && index < room_count - 1)) {
+		int other = action[0] == 'u' ? index - 1 : index + 1;
+		room_entry moved = rooms[index];
+		rooms[index] = rooms[other];
+		rooms[other] = moved;
+	} else if (strcmp(action, "delete") == 0 && index != -1 && room_count > 1) { // The last room can never be deleted.
+		delete_room_messages(rooms[index].id);
+		for (int i = index; i < room_count - 1; i++) rooms[i] = rooms[i + 1];
+		room_count--;
+	} else {
+		send_reply(client, "400 Bad Request", "That change is not possible.");
+		return;
+	}
+	save_rooms();
+	printf("[ROOM] %s: %s\n", current_name(asker), action);
+	fflush(stdout);
+	send_reply(client, "200 OK", reply);
 }
 
 // CHAT HISTORY SEND HELPER
@@ -846,6 +1006,7 @@ int main(int argc, char *argv[]) {
 	load_clients(); // They all show as offline until their page sends its next heartbeat. Any older than the forget limit are dropped by the first clean-up.
 	load_admins(); // Must come after the clients are loaded, because it hands the admin role to clients already in the list.
 	load_links(); // Which extra devices belong to which account.
+	load_rooms();
 
 	listen(server_fd, 32); // Switches the socket into 'waiting for visitors' mode with a queue of 32, as a page with several videos asks for many things at once.
 	printf("=== SERVER ONLINE (Port %d) ===\n", PORT);
@@ -921,6 +1082,14 @@ int main(int argc, char *argv[]) {
 				send_uploaded_file(client_fd, buffer);
 			}
 
+			// ROOMS
+			else if (strncmp(buffer, "GET /rooms ", 11) == 0) {
+				send_room_list(client_fd);
+			}
+			else if (strncmp(buffer, "POST /rooms ", 12) == 0 && body_start != NULL) {
+				change_rooms(client_fd, body_start);
+			}
+
 			// SERVE CHAT HISTORY
 			else if (strncmp(buffer, "GET /messages ", 14) == 0) { // Check if the browser is asking for the chat history.
 				send_chat_file(client_fd);
@@ -931,21 +1100,23 @@ int main(int argc, char *argv[]) {
 				const char *status = "400 Bad Request"; // Default HTTP status when the message is unusable.
 				const char *reply = "Message was empty."; // Default reply text when rejected.
 				if (body_start != NULL) {
-					char *split = strchr(body_start, '\n'); // The body is the client id, a line break, then the message.
-					if (split != NULL) {
-						*split = '\0'; // Cut the body in two so 'body_start' is the client id and 'split + 1' is the message.
+					char *split = strchr(body_start, '\n'); // The body is the client id, a line break, then the room id, a line break and the message.
+					char *second_split = split != NULL ? strchr(split + 1, '\n') : NULL;
+					if (second_split != NULL) {
+						*split = '\0'; // Cut the body so 'body_start' is the client id, 'split + 1' the room id and 'second_split + 1' the message.
+						int room_id = atoi(split + 1);
 						char client_id[33];
 						char text[MAX_TEXT_LEN];
 						clean_field(client_id, body_start, sizeof(client_id));
-						clean_field(text, split + 1, sizeof(text));
-						if (client_id[0] != '\0' && text[0] != '\0') {
+						clean_field(text, second_split + 1, sizeof(text));
+						if (client_id[0] != '\0' && text[0] != '\0' && find_room(room_id) != -1) {
 							int index = record_client(client_id); // Look the client up, creating it if this is its first contact. The server decides the name, so nobody can post under a name they have not been given.
 							if (index == -1) {
 								status = "500 Internal Server Error";
 								reply = "Out of memory.";
 							} else {
 								const char *name = current_name(index);
-								append_chat_message(name, text, clients[index].role, clients[index].number); // The role is stamped on the message now, so later changes to the role do not rewrite history. The number says who wrote it, because names can change or be shared.
+								append_chat_message(name, text, clients[index].role, clients[index].number, room_id); // The role is stamped on the message now, so later changes to the role do not rewrite history. The number says who wrote it, because names can change or be shared.
 								printf("[CHAT] %s: %s\n", name, text); // Log the chat message in the server's terminal window.
 								fflush(stdout);
 								status = "200 OK";
