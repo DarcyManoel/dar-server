@@ -16,6 +16,7 @@
 	#include <winsock2.h> // Networking code.
 	#include <ws2tcpip.h> // Internet definitions.
 	#include <direct.h> // Creating folders.
+	#include <io.h> // Listing a folder.
 	#pragma comment(lib, "ws2_32.lib") // Tells the Windows compiler to attach its network engine.
 	typedef SOCKET socket_t; // Creates a custom nickname 'socket_t' for Windows's connection ID.
 	#define INVALID_SOCK INVALID_SOCKET
@@ -26,7 +27,8 @@
 #else // POSIX / UNIX (MACOS, LINUX)
 	#include <unistd.h> // Basic system commands.
 	#include <libgen.h> // Find the executable's folder.
-	#include <sys/stat.h> // Creating folders.
+	#include <sys/stat.h> // Creating folders and reading file details.
+	#include <dirent.h> // Listing a folder.
 	#include <sys/socket.h> // Network connection commands.
 	#include <netinet/in.h> // Internet address structures.
 	typedef int socket_t; // A network connection ID is just an integer.
@@ -942,6 +944,454 @@ void send_chat_file(socket_t client) {
 	}
 }
 
+// STATE STORAGE FOR OTHER WEBSITES (same routes, header, replies and file names as the old relay server)
+#define STATES_DIR "data/states" // One <key>.json file per website.
+#define READ_SECRET_FILE "data/read_secret.txt"
+#define WRITE_SECRET_FILE "data/write_secret.txt"
+#define MAX_SYNC_BYTES (10 * 1024 * 1024)
+#define MAX_KEY_LEN 65 // 64 characters and the end marker.
+#define MAX_LOG_ENTRIES 200
+#define MAX_COUNTED_KEYS 200
+
+typedef struct {
+	int id;
+	time_t time;
+	char key[MAX_KEY_LEN];
+	int is_inbound;
+	int status;
+	long bytes;
+} transfer_entry;
+typedef struct {
+	char key[MAX_KEY_LEN];
+	long long bytes_in;
+	long long bytes_out;
+} key_counter;
+transfer_entry transfer_log[MAX_LOG_ENTRIES]; // A ring: entry number n lives in slot n % MAX_LOG_ENTRIES.
+int transfer_count = 0;
+key_counter key_counters[MAX_COUNTED_KEYS];
+int key_counter_count = 0;
+long long total_bytes_in = 0, total_bytes_out = 0; // Counted since the server started.
+time_t server_started = 0;
+
+int is_valid_key(const char *key) {
+	size_t length = strlen(key);
+	return length >= 1 && length <= 64 && strspn(key, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == length; // No dots or slashes, so a key can never leave the folder.
+}
+
+key_counter *find_counter(const char *key, int create) {
+	for (int i = 0; i < key_counter_count; i++) if (strcmp(key_counters[i].key, key) == 0) return &key_counters[i];
+	if (!create || key_counter_count == MAX_COUNTED_KEYS) return NULL;
+	key_counter *counter = &key_counters[key_counter_count++];
+	memset(counter, 0, sizeof(*counter));
+	snprintf(counter->key, MAX_KEY_LEN, "%s", key);
+	return counter;
+}
+
+void record_transfer(const char *key, int is_inbound, int status, long bytes) {
+	transfer_entry *entry = &transfer_log[transfer_count % MAX_LOG_ENTRIES];
+	entry->id = ++transfer_count;
+	entry->time = time(NULL);
+	snprintf(entry->key, MAX_KEY_LEN, "%s", key);
+	entry->is_inbound = is_inbound;
+	entry->status = status;
+	entry->bytes = bytes;
+	if (status != 200) return;
+	if (is_inbound) total_bytes_in += bytes;
+	else total_bytes_out += bytes;
+	key_counter *counter = find_counter(key, 1);
+	if (counter == NULL) return;
+	if (is_inbound) counter->bytes_in += bytes;
+	else counter->bytes_out += bytes;
+}
+
+void read_secret(const char *path, char *dest, size_t max_len) {
+	dest[0] = '\0';
+	FILE *file = fopen(path, "r");
+	if (file == NULL) return;
+	if (fgets(dest, (int)max_len, file) == NULL) dest[0] = '\0';
+	dest[strcspn(dest, "\r\n \t")] = '\0';
+	fclose(file);
+}
+
+void create_secret(const char *path) {
+	const char *alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+	char secret[25];
+	unsigned int value = 0;
+	for (int i = 0; i < 24; i++) {
+		if (i % 4 == 0 && !secure_random(&value)) return; // Keep the old secret rather than write a weak one.
+		secret[i] = alphabet[value & 63];
+		value >>= 6;
+	}
+	secret[24] = '\0';
+	FILE *file = fopen(path, "w");
+	if (file == NULL) return;
+	#ifndef _WIN32
+		chmod(path, 0600); // Only the account running the server may read it.
+	#endif
+	fputs(secret, file);
+	fclose(file);
+}
+
+void ensure_storage(void) {
+	MAKE_DIR(STATES_DIR);
+	char secret[128];
+	read_secret(READ_SECRET_FILE, secret, sizeof(secret));
+	if (secret[0] == '\0') create_secret(READ_SECRET_FILE);
+	read_secret(WRITE_SECRET_FILE, secret, sizeof(secret));
+	if (secret[0] == '\0') create_secret(WRITE_SECRET_FILE);
+	server_started = time(NULL);
+}
+
+int token_matches(const char *provided, const char *path) {
+	char secret[128];
+	read_secret(path, secret, sizeof(secret));
+	size_t length = strlen(secret);
+	if (length == 0 || strlen(provided) != length) return 0;
+	unsigned char difference = 0;
+	for (size_t i = 0; i < length; i++) difference |= (unsigned char)(provided[i] ^ secret[i]); // Every byte is compared, so timing reveals nothing about how much was right.
+	return difference == 0;
+}
+
+void read_header(const char *request, const char *name, char *dest, size_t max_len) {
+	dest[0] = '\0';
+	size_t name_len = strlen(name);
+	const char *line = strstr(request, "\r\n");
+	while (line != NULL) {
+		line += 2;
+		if (line[0] == '\r') return; // The blank line ends the headers.
+		size_t i = 0;
+		while (i < name_len && ((line[i] | 32) == (name[i] | 32))) i++; // Header names ignore capitals.
+		if (i == name_len && line[i] == ':') {
+			const char *value = line + i + 1;
+			while (*value == ' ') value++;
+			size_t length = strcspn(value, "\r\n");
+			if (length >= max_len) return;
+			memcpy(dest, value, length);
+			dest[length] = '\0';
+			return;
+		}
+		line = strstr(line, "\r\n");
+	}
+}
+
+void send_json(socket_t client, const char *status, const char *json) {
+	char response[768];
+	int length = snprintf(response, sizeof(response),
+		"HTTP/1.1 %s\r\n"
+		"Content-Type: application/json\r\n"
+		"Cache-Control: no-store\r\n"
+		"Access-Control-Allow-Origin: *\r\n" // Other websites are the callers.
+		"Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+		"Access-Control-Allow-Headers: Content-Type, X-Auth-Token\r\n"
+		"Content-Length: %zu\r\n\r\n%s",
+		status, strlen(json), json);
+	write_all(client, response, (size_t)length);
+}
+
+// JSON CHECKER. Each function returns the position after what it read, or NULL if it is not valid.
+const char *skip_spaces(const char *p) {
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	return p;
+}
+
+const char *check_string(const char *p) {
+	if (*p != '"') return NULL;
+	for (p++; *p != '"'; p++) {
+		if ((unsigned char)*p < 0x20) return NULL; // Also catches the end of the text.
+		if (*p != '\\') continue;
+		p++;
+		if (*p == 'u') {
+			for (int i = 0; i < 4; i++) {
+				p++;
+				if (*p == '\0' || strchr("0123456789abcdefABCDEF", *p) == NULL) return NULL;
+			}
+		} else if (*p == '\0' || strchr("\"\\/bfnrt", *p) == NULL) return NULL;
+	}
+	return p + 1;
+}
+
+const char *skip_digits(const char *p) {
+	if (*p < '0' || *p > '9') return NULL;
+	while (*p >= '0' && *p <= '9') p++;
+	return p;
+}
+
+const char *check_value(const char *p, int depth) {
+	if (depth > 500) return NULL; // Stops deeply nested text from exhausting memory.
+	p = skip_spaces(p);
+	if (*p == '"') return check_string(p);
+	if (*p == '{' || *p == '[') {
+		char close = *p == '{' ? '}' : ']';
+		p = skip_spaces(p + 1);
+		if (*p == close) return p + 1;
+		while (1) {
+			if (close == '}') {
+				p = check_string(skip_spaces(p));
+				if (p == NULL) return NULL;
+				p = skip_spaces(p);
+				if (*p != ':') return NULL;
+				p++;
+			}
+			p = check_value(p, depth + 1);
+			if (p == NULL) return NULL;
+			p = skip_spaces(p);
+			if (*p == close) return p + 1;
+			if (*p != ',') return NULL;
+			p++;
+		}
+	}
+	const char *words[] = { "true", "false", "null", "NaN", "Infinity", "-Infinity" }; // The last three because the old server accepted them.
+	for (int i = 0; i < 6; i++) if (strncmp(p, words[i], strlen(words[i])) == 0) return p + strlen(words[i]);
+	if (*p == '-') p++;
+	if (*p == '0') p++;
+	else if ((p = skip_digits(p)) == NULL) return NULL;
+	if (*p == '.' && (p = skip_digits(p + 1)) == NULL) return NULL;
+	if (*p == 'e' || *p == 'E') {
+		p++;
+		if (*p == '+' || *p == '-') p++;
+		p = skip_digits(p);
+	}
+	return p;
+}
+
+int is_valid_json(const char *text, size_t length) {
+	if (strlen(text) != length) return 0; // A zero byte is never valid.
+	const char *end = check_value(text, 0);
+	return end != NULL && *skip_spaces(end) == '\0';
+}
+
+// Reads and throws away a rejected body, so the browser receives the error instead of a broken connection.
+void discard_body(socket_t client, long remaining) {
+	char chunk[8192];
+	time_t started = time(NULL);
+	if (remaining > 2 * MAX_SYNC_BYTES) return;
+	while (remaining > 0 && time(NULL) - started <= 10) {
+		int n = (int)READ_SOCKET(client, chunk, (int)sizeof(chunk));
+		if (n <= 0) return;
+		remaining -= n;
+	}
+}
+
+void handle_sync(socket_t client, const char *request, const char *body, int body_read, long content_length, int is_post) {
+	char key[MAX_KEY_LEN + 8] = "default";
+	const char *line_end = strstr(request, " HTTP/");
+	const char *has_key = strstr(request, "?key=");
+	if (has_key == NULL) has_key = strstr(request, "&key=");
+	if (has_key != NULL && line_end != NULL && has_key < line_end) read_query_value(request, "key", key, sizeof(key));
+	long unread = content_length - body_read;
+	const char *status = NULL, *reply = NULL;
+	char token[128], path[128];
+	read_header(request, "X-Auth-Token", token, sizeof(token));
+
+	if (!is_valid_key(key)) {
+		status = "400 Bad Request";
+		reply = "{\"error\": \"invalid key\"}";
+		snprintf(key, sizeof(key), "(invalid)");
+	} else if (!token_matches(token, WRITE_SECRET_FILE) && (is_post || !token_matches(token, READ_SECRET_FILE))) { // Reading accepts either token, writing only the write token.
+		status = "401 Unauthorized";
+		reply = "{\"error\": \"unauthorized\"}";
+	} else if (is_post && content_length < 0) {
+		status = "400 Bad Request";
+		reply = "{\"error\": \"bad content length\"}";
+	} else if (is_post && content_length > MAX_SYNC_BYTES) {
+		status = "413 Payload Too Large";
+		reply = "{\"error\": \"payload too large\"}";
+	}
+	if (status != NULL) {
+		if (is_post) discard_body(client, unread);
+		record_transfer(key, is_post, atoi(status), 0);
+		send_json(client, status, reply);
+		return;
+	}
+	snprintf(path, sizeof(path), "%s/%s.json", STATES_DIR, key);
+
+	if (!is_post) {
+		FILE *file = fopen(path, "rb");
+		if (file == NULL) {
+			record_transfer(key, 0, 404, 0);
+			send_json(client, "404 Not Found", "{\"error\": \"no state for key\"}");
+			return;
+		}
+		fseek(file, 0, SEEK_END);
+		long length = ftell(file);
+		rewind(file);
+		char header[384];
+		int header_len = snprintf(header, sizeof(header), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %ld\r\n\r\n", length);
+		int sending = write_all(client, header, (size_t)header_len);
+		char chunk[8192];
+		size_t n;
+		while (sending && (n = fread(chunk, 1, sizeof(chunk), file)) > 0) sending = write_all(client, chunk, n);
+		fclose(file);
+		record_transfer(key, 0, 200, length);
+		return;
+	}
+
+	char *data = malloc((size_t)content_length + 1);
+	if (data == NULL) {
+		record_transfer(key, 1, 500, 0);
+		send_json(client, "500 Internal Server Error", "{\"error\": \"could not save\"}");
+		return;
+	}
+	long received = body_read > content_length ? content_length : body_read;
+	if (received > 0) memcpy(data, body, (size_t)received);
+	time_t started = time(NULL);
+	while (received < content_length && time(NULL) - started <= UPLOAD_TIME_LIMIT_SECONDS) {
+		int n = (int)READ_SOCKET(client, data + received, (int)(content_length - received));
+		if (n <= 0) break;
+		received += n;
+	}
+	data[received] = '\0';
+
+	if (received != content_length || !is_valid_json(data, (size_t)received)) {
+		record_transfer(key, 1, 400, received);
+		send_json(client, "400 Bad Request", "{\"error\": \"invalid json\"}");
+	} else {
+		char temporary_path[140];
+		snprintf(temporary_path, sizeof(temporary_path), "%s.tmp", path);
+		FILE *file = fopen(temporary_path, "wb");
+		int saved = file != NULL && fwrite(data, 1, (size_t)received, file) == (size_t)received;
+		if (file != NULL && fclose(file) != 0) saved = 0;
+		#ifdef _WIN32
+			if (saved) remove(path); // Windows will not rename over an existing file.
+		#else
+			if (saved) chmod(temporary_path, 0600);
+		#endif
+		if (saved && rename(temporary_path, path) == 0) { // A reader never sees a half-written state.
+			char json[256];
+			snprintf(json, sizeof(json), "{\"status\": \"saved\", \"key\": \"%s\", \"bytes\": %ld, \"timestamp\": %ld}", key, received, (long)time(NULL));
+			record_transfer(key, 1, 200, received);
+			send_json(client, "200 OK", json);
+		} else {
+			remove(temporary_path);
+			record_transfer(key, 1, 500, 0);
+			send_json(client, "500 Internal Server Error", "{\"error\": \"could not save\"}");
+		}
+	}
+	free(data);
+}
+
+// DASHBOARD DATA FOR ADMINS
+typedef struct {
+	char *text;
+	size_t used;
+	size_t capacity;
+} text_buffer;
+
+void add_text(text_buffer *buffer, const char *line) {
+	size_t length = strlen(line);
+	if (buffer->used + length + 1 > buffer->capacity) {
+		size_t capacity = (buffer->capacity + length) * 2 + 1024;
+		char *grown = realloc(buffer->text, capacity);
+		if (grown == NULL) return;
+		buffer->text = grown;
+		buffer->capacity = capacity;
+	}
+	memcpy(buffer->text + buffer->used, line, length + 1);
+	buffer->used += length;
+}
+
+void add_key_line(text_buffer *buffer, const char *key) {
+	char path[128], line[256];
+	snprintf(path, sizeof(path), "%s/%s.json", STATES_DIR, key);
+	struct stat info;
+	int exists = stat(path, &info) == 0;
+	key_counter *counter = find_counter(key, 0);
+	snprintf(line, sizeof(line), "K\t%s\t%ld\t%ld\t%lld\t%lld\n", key, exists ? (long)info.st_size : 0L, exists ? (long)info.st_mtime : 0L, counter ? counter->bytes_in : 0LL, counter ? counter->bytes_out : 0LL);
+	add_text(buffer, line);
+}
+
+void add_stored_file(text_buffer *buffer, const char *name) {
+	size_t length = strlen(name);
+	if (length <= 5 || length - 5 >= MAX_KEY_LEN || strcmp(name + length - 5, ".json") != 0) return;
+	char key[MAX_KEY_LEN];
+	snprintf(key, sizeof(key), "%.*s", (int)(length - 5), name);
+	if (is_valid_key(key)) add_key_line(buffer, key);
+}
+
+void send_storage_stats(socket_t client) {
+	text_buffer buffer = { NULL, 0, 0 };
+	char line[320], read_token[128], write_token[128];
+	read_secret(READ_SECRET_FILE, read_token, sizeof(read_token));
+	read_secret(WRITE_SECRET_FILE, write_token, sizeof(write_token));
+	snprintf(line, sizeof(line), "T\t%s\t%s\n", read_token, write_token);
+	add_text(&buffer, line);
+	snprintf(line, sizeof(line), "C\t%d\t%lld\t%lld\t%ld\n", transfer_count, total_bytes_in, total_bytes_out, (long)(time(NULL) - server_started));
+	add_text(&buffer, line);
+
+	#ifdef _WIN32
+		struct _finddata_t found;
+		intptr_t search = _findfirst(STATES_DIR "/*.json", &found);
+		if (search != -1) {
+			do add_stored_file(&buffer, found.name); while (_findnext(search, &found) == 0);
+			_findclose(search);
+		}
+	#else
+		DIR *folder = opendir(STATES_DIR);
+		if (folder != NULL) {
+			struct dirent *item;
+			while ((item = readdir(folder)) != NULL) add_stored_file(&buffer, item->d_name);
+			closedir(folder);
+		}
+	#endif
+
+	int first = transfer_count > MAX_LOG_ENTRIES ? transfer_count - MAX_LOG_ENTRIES : 0;
+	for (int i = first; i < transfer_count; i++) {
+		transfer_entry *entry = &transfer_log[i % MAX_LOG_ENTRIES];
+		snprintf(line, sizeof(line), "L\t%d\t%ld\t%s\t%s\t%d\t%ld\n", entry->id, (long)entry->time, entry->key, entry->is_inbound ? "IN" : "OUT", entry->status, entry->bytes);
+		add_text(&buffer, line);
+	}
+	if (buffer.text == NULL) send_reply(client, "500 Internal Server Error", "Out of memory.");
+	else send_asset(client, "text/plain; charset=utf-8", (const unsigned char *)buffer.text, (unsigned int)buffer.used);
+	free(buffer.text);
+}
+
+void handle_storage(socket_t client, char *body) {
+	char *action = strchr(body, '\n'); // The body is the client id, the action, then what it applies to.
+	char *argument = NULL;
+	if (action != NULL) {
+		*action++ = '\0';
+		argument = strchr(action, '\n');
+		if (argument != NULL) *argument++ = '\0';
+	}
+	int asker = argument != NULL ? find_client(body) : -1;
+	if (asker == -1 || clients[asker].role != ROLE_ADMIN) {
+		send_reply(client, "403 Forbidden", "Forbidden: admins only.");
+		return;
+	}
+	char path[128];
+	snprintf(path, sizeof(path), "%s/%.64s.json", STATES_DIR, argument);
+
+	if (strcmp(action, "stats") == 0) {
+		send_storage_stats(client);
+	} else if (strcmp(action, "cycle") == 0 && (strcmp(argument, "read") == 0 || strcmp(argument, "write") == 0)) {
+		create_secret(argument[0] == 'r' ? READ_SECRET_FILE : WRITE_SECRET_FILE);
+		printf("[STORAGE] %s cycled the %s token\n", current_name(asker), argument);
+		fflush(stdout);
+		send_reply(client, "200 OK", "Cycled.");
+	} else if (strcmp(action, "view") == 0 && is_valid_key(argument)) {
+		FILE *file = fopen(path, "rb");
+		if (file == NULL) {
+			send_reply(client, "404 Not Found", "No state for key.");
+			return;
+		}
+		fseek(file, 0, SEEK_END);
+		long length = ftell(file);
+		rewind(file);
+		char *data = malloc((size_t)length + 1);
+		if (data != NULL && fread(data, 1, (size_t)length, file) == (size_t)length) send_asset(client, "text/plain; charset=utf-8", (const unsigned char *)data, (unsigned int)length);
+		else send_reply(client, "500 Internal Server Error", "Could not read it.");
+		free(data);
+		fclose(file);
+	} else if (strcmp(action, "delete") == 0 && is_valid_key(argument)) {
+		remove(path);
+		key_counter *counter = find_counter(argument, 0);
+		if (counter != NULL) *counter = key_counters[--key_counter_count];
+		send_reply(client, "200 OK", "Deleted.");
+	} else {
+		send_reply(client, "400 Bad Request", "Unknown request.");
+	}
+}
+
 // PROGRAM
 int main(int argc, char *argv[]) {
 
@@ -954,6 +1404,7 @@ int main(int argc, char *argv[]) {
 
 	MAKE_DIR("data"); // Create a 'data' subfolder inside the program's folder if it does not exist yet.
 	MAKE_DIR(UPLOAD_DIR);
+	ensure_storage();
 
 	#ifndef _WIN32
 		signal(SIGPIPE, SIG_IGN); // A browser closing mid-download must not stop the server.
@@ -1080,6 +1531,17 @@ int main(int argc, char *argv[]) {
 			// SERVE AN UPLOADED FILE
 			else if (strncmp(buffer, "GET /files/", 11) == 0) {
 				send_uploaded_file(client_fd, buffer);
+			}
+
+			// SAVE STATES FOR OTHER WEBSITES
+			else if (strncmp(buffer, "OPTIONS /sync", 13) == 0) { // The browser asking permission before a cross-site request.
+				send_json(client_fd, "204 No Content", "");
+			}
+			else if ((strncmp(buffer, "GET /sync", 9) == 0 && (buffer[9] == '?' || buffer[9] == ' ')) || (strncmp(buffer, "POST /sync", 10) == 0 && (buffer[10] == '?' || buffer[10] == ' '))) {
+				if (body_start != NULL) handle_sync(client_fd, buffer, body_start, total_read - (int)(body_start - buffer), content_length, buffer[0] == 'P');
+			}
+			else if (strncmp(buffer, "POST /storage ", 14) == 0 && body_start != NULL) {
+				handle_storage(client_fd, body_start);
 			}
 
 			// ROOMS

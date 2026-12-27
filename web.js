@@ -37,6 +37,7 @@ if (clientId === ``) {
 }
 
 let nameChangesLeft = 0 // Filled in by every heartbeat reply. The server is the authority, this copy only drives the buttons.
+let currentView = `chat` // The page always starts on the chat.
 let isAdmin = false // Filled in by every heartbeat reply. It only decides whether delete buttons are drawn, the server still checks the role on every delete.
 let currentName = `` // Filled in by every heartbeat reply, so renaming to the name you already have can be skipped without asking.
 let openCardNumber = 0 // The client number of whoever the profile window is showing, or 0 while it is closed.
@@ -214,7 +215,7 @@ let findUnreadRooms = (messageLines) => {
 		let messageId = Number(fields[0])
 		let roomId = readRoomId(line)
 
-		let isSeen = storedText === null || (roomId === currentRoomId && document.visibilityState !== `hidden`) // On the first visit, existing history counts as read.
+		let isSeen = storedText === null || (roomId === currentRoomId && currentView === `chat` && document.visibilityState !== `hidden`) // On the first visit, existing history counts as read.
 		if (isSeen) {
 			lastReadIds[roomId] = Math.max(lastReadIds[roomId] || 0, messageId)
 		} else if (messageId > (lastReadIds[roomId] || 0) && Number(fields[5]) !== myClientNumber) {
@@ -751,6 +752,7 @@ let refreshConnections = async () => {
 		if (connection.isYou) {
 			if (isAdmin !== connection.isAdmin) { // The role just changed, for example right after being appointed.
 				isAdmin = connection.isAdmin
+				menuButton.hidden = !isAdmin
 				loadMessages() // Redraw the chat now so the delete buttons appear or disappear straight away.
 			}
 
@@ -1032,3 +1034,156 @@ loadMessages()
 refreshConnections() // Register as connected straight away instead of waiting for the first interval.
 setInterval(loadMessages, 3000) // Re-fetch the history every 3 seconds so other people's messages appear.
 setInterval(refreshConnections, 3000) // Send a heartbeat and refresh the connections list every 3 seconds. The server shows anyone silent for 10 seconds as offline.
+let menuButton = document.getElementById(`menu-button`)
+let menuView = document.getElementById(`menu-view`)
+let storageView = document.getElementById(`storage-view`)
+let readTokenField = document.getElementById(`read-token`)
+let writeTokenField = document.getElementById(`write-token`)
+let trafficGraph = document.getElementById(`traffic-graph`)
+let keyList = document.getElementById(`key-list`)
+let stateViewer = document.getElementById(`state-viewer`)
+let lastKeyListText = ``
+
+let showView = (viewName) => {
+	currentView = viewName
+	content.hidden = viewName !== `chat`
+	menuView.hidden = viewName !== `menu`
+	storageView.hidden = viewName !== `storage`
+	stateViewer.hidden = true
+	if (viewName === `storage`) refreshStorage()
+	if (viewName === `chat`) loadMessages()
+}
+
+let requestStorage = (action, argument) => fetch(`/storage`, {
+	method: `POST`,
+	body: `${clientId}\n${action}\n${argument}` // The server checks that this client is an admin every time.
+})
+
+let formatBytes = (byteCount) => {
+	if (byteCount < 1024) return `${byteCount} B`
+	if (byteCount < 1048576) return `${(byteCount / 1024).toFixed(1)} KB`
+	return `${(byteCount / 1048576).toFixed(2)} MB`
+}
+
+let drawTraffic = (entries) => {
+	let recentEntries = entries.slice(-60)
+	let largestBytes = Math.max(1, ...recentEntries.map((entry) => entry.bytes))
+
+	trafficGraph.replaceChildren(...recentEntries.map((entry) => {
+		let bar = document.createElement(`div`)
+		bar.className = entry.status !== 200 ? `failed` : entry.direction === `IN` ? `inbound` : `outbound`
+		bar.style.height = `${Math.max(4, entry.bytes / largestBytes * 100)}%`
+		bar.title = `${new Date(entry.timeSeconds * 1000).toLocaleTimeString()} ${entry.key} ${entry.direction} ${entry.status} ${formatBytes(entry.bytes)}`
+		return bar
+	}))
+}
+
+let createKeyButton = (label, runAction) => {
+	let keyButton = document.createElement(`button`)
+	keyButton.textContent = label
+	keyButton.addEventListener(`click`, runAction)
+	return keyButton
+}
+
+let viewState = async (keyName) => {
+	let response = await requestStorage(`view`, keyName)
+	let text = await response.text()
+
+	try {
+		text = JSON.stringify(JSON.parse(text), null, 2)
+	} catch (error) {
+		// Shown exactly as stored.
+	}
+
+	stateViewer.textContent = text.slice(0, 200000)
+	stateViewer.hidden = false
+}
+
+let deleteState = async (keyName) => {
+	if (!confirm(`Delete the stored data for ${keyName}? This cannot be undone.`)) return
+
+	await requestStorage(`delete`, keyName)
+	stateViewer.hidden = true
+	refreshStorage()
+}
+
+let drawKeys = (keyRecords) => {
+	let keyListText = JSON.stringify(keyRecords)
+	if (keyListText === lastKeyListText) return // Rebuilding every poll would swallow clicks.
+	lastKeyListText = keyListText
+
+	keyList.replaceChildren(...keyRecords.map((record) => {
+		let keyRow = document.createElement(`div`)
+		keyRow.className = `key-row`
+
+		let nameLabel = document.createElement(`strong`)
+		nameLabel.textContent = record.key
+
+		let detailLabel = document.createElement(`small`)
+		let updatedText = record.modifiedSeconds ? new Date(record.modifiedSeconds * 1000).toLocaleString() : `not stored`
+		detailLabel.textContent = `${formatBytes(record.storedBytes)} \u00b7 ${updatedText} \u00b7 ${formatBytes(record.bytesIn)} in, ${formatBytes(record.bytesOut)} out`
+
+		keyRow.append(nameLabel, detailLabel, createKeyButton(`View`, () => viewState(record.key)), createKeyButton(`Delete`, () => deleteState(record.key)))
+		return keyRow
+	}))
+
+	if (keyRecords.length === 0) keyList.textContent = `Nothing stored yet.`
+}
+
+let refreshStorage = async () => {
+	let response = await requestStorage(`stats`, ``)
+	if (!response.ok) return
+
+	let entries = []
+	let keyRecords = []
+
+	for (let line of (await response.text()).split(`\n`)) {
+		let fields = line.split(`\t`)
+
+		if (fields[0] === `T`) {
+			if (readTokenField.value !== fields[1]) readTokenField.value = fields[1] // Only when changed, so a selection is not lost.
+			if (writeTokenField.value !== fields[2]) writeTokenField.value = fields[2]
+		} else if (fields[0] === `C`) {
+			document.getElementById(`storage-totals`).textContent = `${fields[1]} requests \u00b7 ${formatBytes(Number(fields[2]))} received \u00b7 ${formatBytes(Number(fields[3]))} sent, since the server started`
+		} else if (fields[0] === `K`) {
+			keyRecords.push({
+				key: fields[1],
+				storedBytes: Number(fields[2]),
+				modifiedSeconds: Number(fields[3]),
+				bytesIn: Number(fields[4]),
+				bytesOut: Number(fields[5])
+			})
+		} else if (fields[0] === `L`) {
+			entries.push({
+				timeSeconds: Number(fields[2]),
+				key: fields[3],
+				direction: fields[4],
+				status: Number(fields[5]),
+				bytes: Number(fields[6])
+			})
+		}
+	}
+
+	drawTraffic(entries)
+	drawKeys(keyRecords)
+}
+
+let cycleToken = async (tokenName) => {
+	if (!confirm(`Replace the ${tokenName} token? Websites using the old one stop working until you give them the new one.`)) return
+
+	await requestStorage(`cycle`, tokenName)
+	refreshStorage()
+}
+
+menuButton.addEventListener(`click`, () => showView(`menu`))
+document.getElementById(`open-chat-button`).addEventListener(`click`, () => showView(`chat`))
+document.getElementById(`open-storage-button`).addEventListener(`click`, () => showView(`storage`))
+document.getElementById(`cycle-read-button`).addEventListener(`click`, () => cycleToken(`read`))
+document.getElementById(`cycle-write-button`).addEventListener(`click`, () => cycleToken(`write`))
+readTokenField.addEventListener(`focus`, () => readTokenField.select())
+writeTokenField.addEventListener(`focus`, () => writeTokenField.select())
+document.getElementById(`storage-address`).textContent = `Sync address: ${location.origin}/sync?key=NAME, with the token in the X-Auth-Token header.`
+
+setInterval(() => {
+	if (currentView === `storage`) refreshStorage()
+}, 2000)

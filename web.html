@@ -8,10 +8,33 @@
 </head>
 <body>
 	<div id="toolbar">
+		<button id="menu-button" title="Main menu" hidden>☰</button>
 		<div id="profile">
 			<button id="profile-name"></button>
 			<small id="profile-role"></small>
 		</div>
+	</div>
+	<div id="menu-view" hidden>
+		<button id="open-chat-button">Chat<small>Rooms and messages</small></button>
+		<button id="open-storage-button">Stored data<small>Save states, tokens and traffic</small></button>
+	</div>
+	<div id="storage-view" hidden>
+		<small id="storage-address"></small>
+		<div class="token">
+			<label for="read-token">Read token</label>
+			<input type="text" id="read-token" readonly>
+			<button id="cycle-read-button" title="Replace the read token">↻</button>
+		</div>
+		<div class="token">
+			<label for="write-token">Write token</label>
+			<input type="text" id="write-token" readonly>
+			<button id="cycle-write-button" title="Replace the write token">↻</button>
+		</div>
+		<small id="storage-totals"></small>
+		<div id="traffic-graph"></div>
+		<small>Blue: received. Yellow: sent. Red: rejected or failed. Last 60 requests.</small>
+		<div id="key-list"></div>
+		<pre id="state-viewer" hidden></pre>
 	</div>
 	<div id="content">
 		<div id="rooms">
