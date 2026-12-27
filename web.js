@@ -13,6 +13,15 @@ let cardDetails = document.getElementById(`card-details`)
 let appointButton = document.getElementById(`appoint-button`)
 let chatField = document.getElementById(`chat-field`)
 let sendButton = document.getElementById(`send-button`)
+let attachButton = document.getElementById(`attach-button`)
+let fileInput = document.getElementById(`file-input`)
+let pendingFileButton = document.getElementById(`pending-file`)
+
+let maximumUploadBytes = 10 * 1024 * 1024 // The server enforces the same limit.
+let pendingFile = null // The file waiting to be sent with the next message.
+let isUploading = false
+let lastDrawnKey = `` // What the chat was last drawn from, so it is only redrawn when something changes.
+let mediaElements = new Map() // Kept between redraws so pictures and videos do not reload or flicker.
 
 let clientId = localStorage.getItem(`client-id`) || `` // Identifies this browser to the server so it is listed once, however many tabs are open.
 if (clientId === ``) {
@@ -33,7 +42,17 @@ let loadMessages = async () => {
 
 	let wasAtBottom = chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 20 // Only jump to the newest message if the reader was already at the bottom, so polling never pulls them away from older messages.
 
-	chatLog.replaceChildren() // Clear the old rows before redrawing the whole history.
+	let drawnKey = JSON.stringify([
+		historyText,
+		isAdmin,
+		new Date().toDateString(),
+		Array.from(connectionsByNumber.values(), (connection) => [connection.number, connection.name])
+	])
+	if (drawnKey === lastDrawnKey) return
+	lastDrawnKey = drawnKey
+
+	let previousRows = new Map(Array.from(chatLog.children, (row) => [row.dataset.key, row])) // Unchanged rows are left in place, because moving a video would pause it.
+	let nextRows = []
 
 	let previousHeading = `` // Who the message above was from, to decide whether this one can sit under the same name.
 	let previousSeconds = 0
@@ -41,7 +60,7 @@ let loadMessages = async () => {
 	for (let line of historyText.split(/\r?\n/)) {
 		if (line === ``) continue
 
-		let [messageId, timestampSeconds, authorName, messageText, authorRole = `0`, authorNumber = `0`] = line.split(`\t`) // Older messages have no role or number field, so they default to a normal user and an unknown author. The text never contains a tab because the server swaps those for spaces.
+		let [messageId, timestampSeconds, authorName, messageText, authorRole = `0`, authorNumber = `0`, storedFileName = ``, originalFileName = ``] = line.split(`\t`) // Older messages have no role or number field, so they default to a normal user and an unknown author. The text never contains a tab because the server swaps those for spaces.
 
 		let messageRow = document.createElement(`div`)
 		messageRow.className = `chat-message`
@@ -129,15 +148,147 @@ let loadMessages = async () => {
 			messageRow.append(avatar, nameLabel, timestampLabel, document.createElement(`br`), textLabel, buttons)
 		}
 
-		chatLog.append(messageRow)
+		messageRow.dataset.key = JSON.stringify([
+			line,
+			isGrouped,
+			isAdmin,
+			timestampLabel.textContent,
+			nameLabel.textContent,
+			nameLabel.className
+		])
+
+		let previousRow = previousRows.get(messageRow.dataset.key)
+		if (previousRow !== undefined) {
+			nextRows.push(previousRow)
+			continue
+		}
+
+		if (storedFileName !== ``) messageRow.append(createAttachment(storedFileName, originalFileName))
+
+		nextRows.push(messageRow)
 	}
 
+	let keptRows = new Set(nextRows)
+	for (let row of Array.from(chatLog.children)) {
+		if (!keptRows.has(row)) row.remove()
+	}
+	nextRows.forEach((row, index) => {
+		if (chatLog.children[index] !== row) chatLog.insertBefore(row, chatLog.children[index] ?? null)
+	})
+
 	if (wasAtBottom) chatLog.scrollTop = chatLog.scrollHeight
+}
+
+let createVideo = (address) => {
+	let video = document.createElement(`video`)
+	video.controls = true
+	video.playsInline = true // Otherwise an iPhone jumps to full screen on play.
+	video.preload = `metadata`
+	video.muted = localStorage.getItem(`video-muted`) === `true` // Sound is on unless this browser muted a video before.
+	video.src = `${address}#t=0.001` // Asks for the first frame, so the player is not blank before it is played.
+
+	video.addEventListener(`volumechange`, () => {
+		localStorage.setItem(`video-muted`, String(video.muted))
+
+		for (let element of mediaElements.values()) {
+			if (element.tagName === `VIDEO`) element.muted = video.muted // The other videos follow the newest choice.
+		}
+	})
+
+	return video
+}
+
+let createAttachment = (storedFileName, originalFileName) => {
+	let attachment = document.createElement(`div`)
+	attachment.className = `attachment`
+
+	let address = `/files/${storedFileName}`
+	let isImage = /\.(png|jpe?g|gif|webp|svg)$/.test(storedFileName) // An SVG shown through an image element cannot run scripts.
+	let isVideo = /\.(mp4|m4v|webm|mov)$/.test(storedFileName)
+
+	if (isVideo) {
+		let video = mediaElements.get(storedFileName) ?? createVideo(address)
+		mediaElements.set(storedFileName, video)
+		attachment.append(video)
+	}
+
+	if (isImage) {
+		let imageLink = document.createElement(`a`)
+		imageLink.href = address
+		imageLink.target = `_blank`
+
+		let image = mediaElements.get(storedFileName)
+		if (image === undefined) {
+			image = document.createElement(`img`)
+			image.src = address
+			image.alt = originalFileName
+			mediaElements.set(storedFileName, image)
+		}
+
+		imageLink.append(image)
+		attachment.append(imageLink)
+	}
+
+	let downloadLink = document.createElement(`a`)
+	downloadLink.className = `download`
+	downloadLink.href = address
+	downloadLink.download = originalFileName // Saves under the name it was uploaded with.
+	downloadLink.textContent = `\u2193 Download ${originalFileName}`
+	attachment.append(downloadLink)
+
+	return attachment
+}
+
+let showPendingFile = (file) => {
+	pendingFile = file
+	pendingFileButton.hidden = file === null
+	pendingFileButton.textContent = file === null ? `` : `${file.name} \u2715`
+	updateSendButton()
+}
+
+let chooseFile = (file) => {
+	if (!file || isUploading) return
+
+	if (file.size === 0 || file.size > maximumUploadBytes) {
+		alert(file.size === 0 ? `That file is empty.` : `Files must be 10 MB or smaller.`)
+		return
+	}
+
+	showPendingFile(file)
+	chatField.focus()
+}
+
+let uploadPendingFile = async (messageText) => {
+	isUploading = true
+	pendingFileButton.textContent = `Uploading\u2026`
+
+	let query = `client=${clientId}&name=${encodeURIComponent(pendingFile.name)}&text=${encodeURIComponent(messageText)}`
+	let response = null
+	try {
+		response = await fetch(`/upload?${query}`, {
+			method: `POST`,
+			body: pendingFile
+		})
+	} catch (error) {
+		response = null // The connection dropped. The file stays attached so it can be sent again.
+	}
+	isUploading = false
+
+	if (response && response.ok) {
+		chatField.value = ``
+		showPendingFile(null)
+	} else {
+		showPendingFile(pendingFile)
+		alert(`The file could not be sent.`)
+	}
+	loadMessages()
 }
 
 let sendMessage = async () => {
 	let messageText = chatField.value.trim()
 
+	if (isUploading) return
+	if (pendingFile !== null) return uploadPendingFile(messageText)
 	if (messageText === ``) return
 
 	let response = await fetch(`/send`, {
@@ -149,6 +300,31 @@ let sendMessage = async () => {
 	updateSendButton() // The field is empty again, so the button goes away.
 	loadMessages()
 }
+
+attachButton.addEventListener(`click`, () => fileInput.click())
+
+fileInput.addEventListener(`change`, () => {
+	chooseFile(fileInput.files[0])
+	fileInput.value = `` // So the same file can be picked again.
+})
+
+pendingFileButton.addEventListener(`click`, () => {
+	if (!isUploading) showPendingFile(null)
+})
+
+window.addEventListener(`dragover`, (event) => event.preventDefault())
+
+window.addEventListener(`drop`, (event) => {
+	event.preventDefault() // Otherwise the browser leaves the chat to open the dropped file.
+	chooseFile(event.dataTransfer.files[0])
+})
+
+chatField.addEventListener(`paste`, (event) => {
+	let file = event.clipboardData.files[0]
+	if (!file) return
+	event.preventDefault()
+	chooseFile(file)
+})
 
 let deleteMessage = async (messageId) => {
 	await fetch(`/delete`, {
@@ -164,7 +340,7 @@ chatField.addEventListener(`keydown`, (event) => {
 })
 
 let updateSendButton = () => {
-	sendButton.hidden = chatField.value.trim() === `` // The button only appears once there is something to send.
+	sendButton.hidden = chatField.value.trim() === `` && pendingFile === null // The button only appears once there is something to send.
 }
 
 chatField.addEventListener(`input`, updateSendButton)
@@ -612,7 +788,7 @@ let showPanel = (state) => {
 let startDrag = (event) => {
 	if (!isPhoneLayout() || dragPointerId !== null) return // Not a phone, or a second finger.
 	if (event.pointerType === `mouse` && event.button !== 0) return
-	if (event.target.tagName === `INPUT`) return // Dragging inside a text box selects text instead.
+	if (event.target.tagName === `INPUT` || event.target.tagName === `VIDEO`) return // Dragging inside a text box selects text, and on a video it moves through it.
 
 	dragPointerId = event.pointerId
 	dragMode = ``

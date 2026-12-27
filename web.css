@@ -284,12 +284,41 @@ body {
 				border: 1px solid #2a2a2a;
 				bottom: .5em;
 
+				>#attach-button {
+					background: none;
+					border: 0;
+					border-radius: .5em;
+					color: #0a84ff;
+					cursor: pointer;
+					font-family: inherit;
+					font-size: 1.5rem;
+					line-height: 1;
+					padding: .1em .35em;
+
+					&:hover {
+						background: #2a2a2a;
+					}
+				}
+				>#pending-file {
+					background: #2a2a2a;
+					border: 0;
+					border-radius: .5em;
+					color: lightgrey;
+					cursor: pointer;
+					font-family: inherit;
+					max-width: 40%;
+					overflow: hidden;
+					padding: .35em .75em;
+					text-overflow: ellipsis;
+					white-space: nowrap;
+				}
 				>#chat-field {
 					background: none;
 					border: none;
 					color: lightgrey;
 					flex: 1;
 					font-size: 1rem;
+					min-width: 0;
 					outline: none;
 					padding: .6em .5em;
 				}
@@ -354,6 +383,37 @@ body {
 
 							&.clickable {
 								cursor: pointer;
+							}
+						}
+						>.attachment {
+							align-items: flex-start;
+							display: flex;
+							flex-direction: column;
+							gap: .35em;
+							margin-top: .25em;
+
+							>a>img {
+								border-radius: .5em;
+								display: block;
+								max-height: 20em;
+								max-width: min(60vw, 24em);
+							}
+							>video {
+								border-radius: .5em;
+								max-height: 20em;
+								max-width: min(100%, 24em);
+							}
+							>.download {
+								border: 1px solid #2a2a2a;
+								border-radius: .5em;
+								color: #0a84ff;
+								padding: .35em .75em;
+								text-decoration: none;
+								word-break: break-word;
+
+								&:hover {
+									background: #1a1a1a;
+								}
 							}
 						}
 						>.hover-time {

@@ -4,6 +4,7 @@
 #include <stdlib.h> // General utilities.
 #include <string.h> // String manipulation.
 #include <time.h> // Time functions for message and client timestamps.
+#include <signal.h> // Ignoring the signal raised when a browser hangs up mid-download.
 
 // FILES FOR WEB ACCESS
 #include "web_html.h"
@@ -38,7 +39,13 @@
 
 // FIXED SETTINGS
 #define PORT 8000 // Traffic sent to ':8000' goes here.
-#define BUFFER_SIZE 4096 // Sets a 4 KB limit for any single incoming request.
+#define BUFFER_SIZE 4096 // Sets a 4 KB limit for any single incoming request, apart from file uploads, which stream to disk.
+#define UPLOAD_DIR "data/uploads" // Where uploaded files are stored, under names the server chooses.
+#define MAX_UPLOAD_BYTES (10 * 1024 * 1024) // Largest file accepted. The page checks the same figure before sending.
+#define UPLOAD_TIME_LIMIT_SECONDS 60 // A slower upload is abandoned, because everyone else waits while it runs.
+#define SOCKET_TIMEOUT_SECONDS 10 // A connection that goes silent this long is dropped so it cannot freeze the server.
+#define VIDEO_CHUNK_BYTES (1024 * 1024) // Most sent for an open-ended video request, so one viewer cannot hold up the server for long.
+#define MAX_FILE_NAME_LEN 100 // Longest original file name kept, in bytes (including the end marker).
 #define CHAT_FILE "data/chat.txt" // Where every chat message is stored, one per line.
 #define CHAT_TEMP_FILE "data/chat.tmp" // Scratch file used while deleting a message.
 #define MAX_NAME_LEN 24 // Longest display name in bytes (including the end marker).
@@ -518,6 +525,210 @@ void append_chat_message(const char *name, const char *text, int role, int numbe
 	fclose(file);
 }
 
+// ADD A MESSAGE THAT CARRIES A FILE
+void append_chat_file_message(const char *name, const char *text, int role, int number, const char *stored_name, const char *file_name) {
+	FILE *file = fopen(CHAT_FILE, "a");
+	if (file == NULL) return;
+	fprintf(file, "%d\t%ld\t%s\t%s\t%d\t%d\t%s\t%s\n", get_next_chat_id(), (long)time(NULL), name, text, role, number, stored_name, file_name); // The usual fields, then the stored file name and the original one.
+	fclose(file);
+}
+
+// SEND EVERY BYTE HELPER
+int write_all(socket_t client, const char *data, size_t len) {
+	while (len > 0) {
+		int sent = (int)WRITE_SOCKET(client, data, (int)len); // A large write may only be partly accepted.
+		if (sent <= 0) return 0; // The browser went away or stopped listening.
+		data += sent;
+		len -= (size_t)sent;
+	}
+	return 1;
+}
+
+// QUERY STRING HELPER
+void read_query_value(const char *request, const char *key, char *dest, size_t max_len) {
+	dest[0] = '\0';
+	const char *position = strchr(request, '?');
+	const char *end = strstr(request, " HTTP/"); // The query stops where the protocol version starts.
+	if (position == NULL || end == NULL) return;
+	size_t key_len = strlen(key);
+	while (position != NULL && position < end) {
+		position++; // Step past the '?' or '&'.
+		if (strncmp(position, key, key_len) == 0 && position[key_len] == '=') {
+			char decoded[BUFFER_SIZE];
+			size_t used = 0;
+			for (const char *c = position + key_len + 1; c < end && *c != '&' && used < sizeof(decoded) - 1; c++) {
+				unsigned int byte = (unsigned char)*c;
+				if (*c == '%' && c + 2 < end && sscanf(c + 1, "%2x", &byte) == 1) c += 2; // '%20' and the like become the byte they stand for.
+				decoded[used++] = (char)byte;
+			}
+			decoded[used] = '\0';
+			clean_field(dest, decoded, max_len); // Removes tabs and line breaks, which would break the chat file.
+			size_t length = strlen(dest);
+			if (length < strlen(decoded)) { // It was cut short, so drop any half of a multi-byte character left at the end.
+				while (length > 0 && ((unsigned char)decoded[length] & 0xC0) == 0x80) length--;
+				dest[length] = '\0';
+			}
+			return;
+		}
+		position = strchr(position, '&');
+	}
+}
+
+// RECEIVE AN UPLOADED FILE
+void receive_upload(socket_t client, const char *request, const char *body, int body_read, long content_length) {
+	char client_id[33], file_name[MAX_FILE_NAME_LEN], text[MAX_TEXT_LEN];
+	read_query_value(request, "client", client_id, sizeof(client_id));
+	read_query_value(request, "name", file_name, sizeof(file_name));
+	read_query_value(request, "text", text, sizeof(text));
+
+	if (client_id[0] == '\0' || file_name[0] == '\0' || content_length <= 0 || content_length > MAX_UPLOAD_BYTES) {
+		send_reply(client, "400 Bad Request", "Missing details, or the file is empty or over 10 MB.");
+		return;
+	}
+
+	char extension[9] = "bin"; // Only short, plain extensions are kept. Nothing else from the sender's name reaches the disk.
+	const char *dot = strrchr(file_name, '.');
+	if (dot != NULL) {
+		size_t length = strlen(dot + 1);
+		if (length > 0 && length <= 8 && strspn(dot + 1, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == length) {
+			for (size_t i = 0; i <= length; i++) extension[i] = (dot[1 + i] >= 'A' && dot[1 + i] <= 'Z') ? (char)(dot[1 + i] + 32) : dot[1 + i];
+		}
+	}
+
+	unsigned int first, second;
+	if (!secure_random(&first) || !secure_random(&second)) {
+		send_reply(client, "500 Internal Server Error", "Could not name the file.");
+		return;
+	}
+	char stored_name[32], path[64];
+	snprintf(stored_name, sizeof(stored_name), "%08x%08x.%s", first, second, extension); // Random, so it cannot be guessed or overwrite another file.
+	snprintf(path, sizeof(path), "%s/%s", UPLOAD_DIR, stored_name);
+
+	FILE *file = fopen(path, "wb");
+	if (file == NULL) {
+		send_reply(client, "500 Internal Server Error", "Could not save the file.");
+		return;
+	}
+
+	time_t started = time(NULL);
+	long received = body_read > content_length ? content_length : body_read; // The first part of the file arrived along with the headers.
+	int failed = fwrite(body, 1, (size_t)received, file) != (size_t)received;
+	char chunk[8192];
+	while (!failed && received < content_length) {
+		long wanted = content_length - received;
+		if (wanted > (long)sizeof(chunk)) wanted = (long)sizeof(chunk);
+		int n = (int)READ_SOCKET(client, chunk, (int)wanted);
+		if (n <= 0 || time(NULL) - started > UPLOAD_TIME_LIMIT_SECONDS || fwrite(chunk, 1, (size_t)n, file) != (size_t)n) failed = 1;
+		else received += n;
+	}
+	if (fclose(file) != 0) failed = 1;
+
+	int index = failed ? -1 : record_client(client_id);
+	if (index == -1) {
+		remove(path); // Never leave a partial file behind.
+		send_reply(client, "400 Bad Request", "Upload failed.");
+		return;
+	}
+	append_chat_file_message(current_name(index), text, clients[index].role, clients[index].number, stored_name, file_name);
+	printf("[FILE] %s uploaded %s\n", current_name(index), file_name);
+	fflush(stdout);
+	send_reply(client, "200 OK", "Sent.");
+}
+
+// SEND AN UPLOADED FILE
+void send_uploaded_file(socket_t client, const char *request) {
+	const char *start = request + strlen("GET /files/");
+	size_t length = strcspn(start, " ?");
+	char stored_name[32], path[64];
+	FILE *file = NULL;
+	if (length > 0 && length < sizeof(stored_name)) {
+		memcpy(stored_name, start, length);
+		stored_name[length] = '\0';
+		if (strspn(stored_name, "abcdefghijklmnopqrstuvwxyz0123456789.") == length && stored_name[0] != '.') { // No slashes, so nothing outside the uploads folder can be asked for.
+			snprintf(path, sizeof(path), "%s/%s", UPLOAD_DIR, stored_name);
+			file = fopen(path, "rb");
+		}
+	}
+	if (file == NULL) {
+		send_reply(client, "404 Not Found", "No such file.");
+		return;
+	}
+
+	const char *dot = strrchr(stored_name, '.');
+	const char *extension = dot != NULL ? dot + 1 : "";
+	const char *type = "application/octet-stream"; // Anything not listed below is downloaded, never displayed.
+	if (strcmp(extension, "png") == 0) type = "image/png";
+	else if (strcmp(extension, "jpg") == 0 || strcmp(extension, "jpeg") == 0) type = "image/jpeg";
+	else if (strcmp(extension, "gif") == 0) type = "image/gif";
+	else if (strcmp(extension, "webp") == 0) type = "image/webp";
+	else if (strcmp(extension, "svg") == 0) type = "image/svg+xml";
+	else if (strcmp(extension, "mp4") == 0 || strcmp(extension, "m4v") == 0) type = "video/mp4";
+	else if (strcmp(extension, "webm") == 0) type = "video/webm";
+	else if (strcmp(extension, "mov") == 0) type = "video/quicktime";
+	int is_video = strncmp(type, "video/", 6) == 0;
+	int is_shown = is_video || strncmp(type, "image/", 6) == 0;
+
+	fseek(file, 0, SEEK_END);
+	long file_len = ftell(file);
+
+	long first_byte = 0, last_byte = file_len - 1;
+	int is_partial = 0;
+	const char *range = strstr(request, "Range: bytes="); // Video players ask for the file in pieces, and Safari will not play without this.
+	if (range == NULL) range = strstr(request, "range: bytes="); // Lowercase from some proxies.
+	if (range != NULL) {
+		long from = 0, to = 0;
+		int found = sscanf(range + strlen("Range: bytes="), "%ld-%ld", &from, &to);
+		if (found >= 1 && from >= 0 && from < file_len) {
+			is_partial = 1;
+			first_byte = from;
+			if (found == 2 && to >= from && to < file_len) last_byte = to;
+			else if (found == 1 && is_video && file_len - from > VIDEO_CHUNK_BYTES) last_byte = from + VIDEO_CHUNK_BYTES - 1; // The player asks again for the rest.
+		}
+	}
+	long send_len = last_byte - first_byte + 1;
+	fseek(file, first_byte, SEEK_SET);
+
+	char content_range[96] = "";
+	if (is_partial) snprintf(content_range, sizeof(content_range), "Content-Range: bytes %ld-%ld/%ld\r\n", first_byte, last_byte, file_len);
+
+	char header[512];
+	int h_len = snprintf(header, sizeof(header),
+		"HTTP/1.1 %s\r\n"
+		"Content-Type: %s\r\n"
+		"Accept-Ranges: bytes\r\n"
+		"%s"
+		"%s"
+		"%s"
+		"X-Content-Type-Options: nosniff\r\n" // Stops the browser guessing a different, riskier type.
+		"Cache-Control: max-age=31536000, immutable\r\n" // A stored file never changes, so the browser can keep it.
+		"Content-Length: %ld\r\n\r\n",
+		is_partial ? "206 Partial Content" : "200 OK",
+		type, content_range,
+		is_shown ? "" : "Content-Disposition: attachment\r\n",
+		strcmp(type, "image/svg+xml") == 0 ? "Content-Security-Policy: sandbox\r\n" : "", // Scripts inside an SVG opened directly are not allowed to run.
+		send_len);
+	int sending = write_all(client, header, (size_t)h_len);
+	char chunk[8192];
+	size_t n;
+	while (sending && send_len > 0 && (n = fread(chunk, 1, send_len < (long)sizeof(chunk) ? (size_t)send_len : sizeof(chunk), file)) > 0) {
+		sending = write_all(client, chunk, n);
+		send_len -= (long)n;
+	}
+	fclose(file);
+}
+
+// REMOVE A MESSAGE'S FILE
+void remove_message_file(const char *line) {
+	for (int tabs = 0; tabs < 6 && line != NULL; tabs++) { // The stored file name is the seventh field.
+		line = strchr(line, '\t');
+		if (line != NULL) line++;
+	}
+	if (line == NULL) return; // An ordinary message.
+	char path[64];
+	snprintf(path, sizeof(path), "%s/%.*s", UPLOAD_DIR, (int)strcspn(line, "\t\n"), line);
+	remove(path);
+}
+
 // REMOVE MESSAGE HELPER
 int delete_chat_message(int target_id) {
 	FILE *source = fopen(CHAT_FILE, "r"); // The current history.
@@ -532,6 +743,7 @@ int delete_chat_message(int target_id) {
 	while (fgets(line, sizeof(line), source) != NULL) {
 		if (atoi(line) == target_id) { // This is the line to remove, so skip copying it.
 			found = 1;
+			remove_message_file(line); // Its uploaded file goes with it.
 			continue;
 		}
 		fputs(line, temp); // Copy every other line unchanged.
@@ -581,6 +793,11 @@ int main(int argc, char *argv[]) {
 	#endif
 
 	MAKE_DIR("data"); // Create a 'data' subfolder inside the program's folder if it does not exist yet.
+	MAKE_DIR(UPLOAD_DIR);
+
+	#ifndef _WIN32
+		signal(SIGPIPE, SIG_IGN); // A browser closing mid-download must not stop the server.
+	#endif
 
 	// TURN ON NETWORKING ON WINDOWS (WINSOCK)
 	#ifdef _WIN32
@@ -630,7 +847,7 @@ int main(int argc, char *argv[]) {
 	load_admins(); // Must come after the clients are loaded, because it hands the admin role to clients already in the list.
 	load_links(); // Which extra devices belong to which account.
 
-	listen(server_fd, 5); // Switches the socket into 'waiting for visitors' mode with a queue of 5.
+	listen(server_fd, 32); // Switches the socket into 'waiting for visitors' mode with a queue of 32, as a page with several videos asks for many things at once.
 	printf("=== SERVER ONLINE (Port %d) ===\n", PORT);
 	printf("Waiting for incoming connections...\n\n");
 	fflush(stdout);
@@ -639,6 +856,14 @@ int main(int argc, char *argv[]) {
 	while (1) {
 		client_fd = accept(server_fd, (struct sockaddr *)&address, &addrlen); // Pause until a device connects.
 		if (client_fd == INVALID_SOCK) continue; // If the connection dropped instantly, skip and wait again.
+
+		#ifdef _WIN32
+			DWORD timeout = SOCKET_TIMEOUT_SECONDS * 1000; // Windows counts in milliseconds.
+		#else
+			struct timeval timeout = { SOCKET_TIMEOUT_SECONDS, 0 };
+		#endif
+		setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout));
+		setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout, sizeof(timeout));
 
 		// READ FULL INCOMING REQUEST (HANDLES SPLIT TCP PACKETS FROM PROXIES)
 		int total_read = 0; // Tracks total bytes received so far.
@@ -684,6 +909,16 @@ int main(int argc, char *argv[]) {
 			// SERVE LOGIC
 			else if (strncmp(buffer, "GET /web.js ", 12) == 0) { // Check if the browser is asking for 'web.js'.
 				send_asset(client_fd, "application/javascript", web_js, web_js_len);
+			}
+
+			// RECEIVE A FILE (PUBLIC)
+			else if (strncmp(buffer, "POST /upload?", 13) == 0 && body_start != NULL) {
+				receive_upload(client_fd, buffer, body_start, total_read - (int)(body_start - buffer), content_length);
+			}
+
+			// SERVE AN UPLOADED FILE
+			else if (strncmp(buffer, "GET /files/", 11) == 0) {
+				send_uploaded_file(client_fd, buffer);
 			}
 
 			// SERVE CHAT HISTORY
