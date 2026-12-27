@@ -342,6 +342,13 @@ body {
 							&.admin {
 								color: #00bfff;
 							}
+							&.clickable {
+								cursor: pointer;
+
+								&:hover {
+									text-decoration: underline;
+								}
+							}
 						}
 						>.buttons-wrapper {
 							background: #000;

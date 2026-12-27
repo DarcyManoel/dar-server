@@ -25,6 +25,7 @@ let isAdmin = false // Filled in by every heartbeat reply. It only decides wheth
 let currentName = `` // Filled in by every heartbeat reply, so renaming to the name you already have can be skipped without asking.
 let openCardNumber = 0 // The client number of whoever the profile window is showing, or 0 while it is closed.
 let cardLastSeenText = `` // What the open profile window says under 'Last seen', so the name list can say the same about the name in use.
+let connectionsByNumber = new Map() // Everyone from the latest heartbeat, looked up by client number when a sender's name in the chat is clicked.
 
 let loadMessages = async () => {
 	let response = await fetch(`/messages`)
@@ -37,7 +38,7 @@ let loadMessages = async () => {
 	for (let line of historyText.split(/\r?\n/)) {
 		if (line === ``) continue
 
-		let [messageId, timestampSeconds, authorName, messageText, authorRole = `0`] = line.split(`\t`) // Older messages have no role field, so they default to a normal user. The text never contains a tab because the server swaps those for spaces.
+		let [messageId, timestampSeconds, authorName, messageText, authorRole = `0`, authorNumber = `0`] = line.split(`\t`) // Older messages have no role or number field, so they default to a normal user and an unknown author. The text never contains a tab because the server swaps those for spaces.
 
 		let messageRow = document.createElement(`div`)
 		messageRow.className = `chat-message`
@@ -55,6 +56,11 @@ let loadMessages = async () => {
 		let nameLabel = document.createElement(`strong`)
 		nameLabel.textContent = authorName // textContent (never innerHTML) so posted text can never run as code.
 		if (authorRole === `1`) nameLabel.classList.add(`admin`) // The role the author had when they sent this message.
+
+		if (connectionsByNumber.has(Number(authorNumber))) { // Only authors the server still knows have a profile to open.
+			nameLabel.classList.add(`clickable`)
+			nameLabel.addEventListener(`click`, (event) => showProfileCard(event, connectionsByNumber.get(Number(authorNumber)))) // Looked up at click time, so the window starts with the newest details.
+		}
 
 		let textLabel = document.createElement(`span`)
 		textLabel.textContent = messageText
@@ -341,6 +347,8 @@ let refreshConnections = async () => {
 	connections.sort((first, second) => first.name.localeCompare(second.name, undefined, {
 		numeric: true
 	})) // Every group is sorted by name alone, with digits compared as numbers so anon2 comes before anon10, and never by last seen because that would reshuffle the rows on every heartbeat.
+
+	connectionsByNumber = new Map(connections.map((connection) => [connection.number, connection]))
 
 	connectionList.replaceChildren() // Clear the old rows before redrawing the whole list.
 

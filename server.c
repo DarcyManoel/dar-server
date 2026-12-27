@@ -511,10 +511,10 @@ int get_next_chat_id(void) {
 }
 
 // ADD MESSAGE HELPER
-void append_chat_message(const char *name, const char *text, int role) {
+void append_chat_message(const char *name, const char *text, int role, int number) {
 	FILE *file = fopen(CHAT_FILE, "a"); // 'a' adds to the end and creates the file if missing.
 	if (file == NULL) return;
-	fprintf(file, "%d\t%ld\t%s\t%s\t%d\n", get_next_chat_id(), (long)time(NULL), name, text, role); // id, unix time, name, text, the author's role at the time. The role goes last so older lines without it still read correctly.
+	fprintf(file, "%d\t%ld\t%s\t%s\t%d\t%d\n", get_next_chat_id(), (long)time(NULL), name, text, role, number); // id, unix time, name, text, the author's role at the time, the author's client number. Newer fields go last so older lines without them still read correctly.
 	fclose(file);
 }
 
@@ -710,7 +710,7 @@ int main(int argc, char *argv[]) {
 								reply = "Out of memory.";
 							} else {
 								const char *name = current_name(index);
-								append_chat_message(name, text, clients[index].role); // The role is stamped on the message now, so later changes to the role do not rewrite history.
+								append_chat_message(name, text, clients[index].role, clients[index].number); // The role is stamped on the message now, so later changes to the role do not rewrite history. The number says who wrote it, because names can change or be shared.
 								printf("[CHAT] %s: %s\n", name, text); // Log the chat message in the server's terminal window.
 								fflush(stdout);
 								status = "200 OK";
