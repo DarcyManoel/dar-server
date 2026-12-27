@@ -335,6 +335,9 @@ body {
 						position: relative;
 						word-wrap: wrap;
 
+						&.grouped {
+							margin-top: -.5em;
+						}
 						>strong{
 							color: #f1c40f;
 							padding-right: .5em;

@@ -35,6 +35,9 @@ let loadMessages = async () => {
 
 	chatLog.replaceChildren() // Clear the old rows before redrawing the whole history.
 
+	let previousHeading = `` // Who the message above was from, to decide whether this one can sit under the same name.
+	let previousSeconds = 0
+
 	for (let line of historyText.split(/\r?\n/)) {
 		if (line === ``) continue
 
@@ -75,7 +78,19 @@ let loadMessages = async () => {
 			buttons.append(deleteButton)
 		}
 
-		messageRow.append(nameLabel, timestampLabel, document.createElement(`br`), textLabel, buttons)
+		let heading = `${authorNumber}\t${authorName}\t${authorRole}` // A new name or role starts a new group, so each heading stays true for the messages under it.
+		let isGrouped = authorNumber !== `0` && heading === previousHeading && Number(timestampSeconds) - previousSeconds <= 7 * 60 // Unknown authors are never grouped, because two people can share a name.
+
+		previousHeading = heading
+		previousSeconds = Number(timestampSeconds)
+
+		if (isGrouped) {
+			messageRow.classList.add(`grouped`)
+			messageRow.title = timestampLabel.textContent // The time is still available by hovering.
+			messageRow.append(textLabel, buttons)
+		} else {
+			messageRow.append(nameLabel, timestampLabel, document.createElement(`br`), textLabel, buttons)
+		}
 
 		chatLog.append(messageRow)
 	}
