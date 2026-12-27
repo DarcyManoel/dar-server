@@ -57,7 +57,7 @@ let loadMessages = async () => {
 		});
 
 		let nameLabel = document.createElement(`strong`)
-		nameLabel.textContent = authorName // textContent (never innerHTML) so posted text can never run as code.
+		nameLabel.textContent = connectionsByNumber.get(Number(authorNumber))?.name ?? authorName // The author's current name, or the saved one if the server no longer knows them. textContent (never innerHTML) so it can never run as code.
 		if (authorRole === `1`) nameLabel.classList.add(`admin`) // The role the author had when they sent this message.
 
 		if (connectionsByNumber.has(Number(authorNumber))) { // Only authors the server still knows have a profile to open.
@@ -78,7 +78,7 @@ let loadMessages = async () => {
 			buttons.append(deleteButton)
 		}
 
-		let heading = `${authorNumber}\t${authorName}\t${authorRole}` // A new name or role starts a new group, so each heading stays true for the messages under it.
+		let heading = `${authorNumber}\t${authorRole}` // A new author or role starts a new group. A name change does not, because every message shows the current name.
 		let isGrouped = authorNumber !== `0` && heading === previousHeading && Number(timestampSeconds) - previousSeconds <= 7 * 60 // Unknown authors are never grouped, because two people can share a name.
 
 		previousHeading = heading
