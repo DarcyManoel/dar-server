@@ -86,10 +86,28 @@ let loadMessages = async () => {
 
 		if (isGrouped) {
 			messageRow.classList.add(`grouped`)
-			messageRow.title = timestampLabel.textContent // The time is still available by hovering.
-			messageRow.append(textLabel, buttons)
+
+			let hoverTimeLabel = document.createElement(`small`)
+			hoverTimeLabel.className = `hover-time`
+			hoverTimeLabel.textContent = new Date(Number(timestampSeconds) * 1000).toLocaleTimeString(undefined, {
+				hour: `numeric`,
+				minute: `2-digit`,
+				hour12: true
+			})
+
+			messageRow.append(hoverTimeLabel, textLabel, buttons)
 		} else {
-			messageRow.append(nameLabel, timestampLabel, document.createElement(`br`), textLabel, buttons)
+			let avatar = document.createElement(`div`)
+			avatar.className = `avatar`
+			avatar.textContent = (Array.from(nameLabel.textContent)[0] ?? ``).toUpperCase() // Array.from keeps an emoji whole.
+			if (authorNumber !== `0`) avatar.style.backgroundColor = `hsl(${Number(authorNumber) * 137 % 360} 45% 40%)` // Stepping 137 degrees round the colour wheel keeps neighbouring numbers far apart. Unknown authors stay grey.
+
+			if (connectionsByNumber.has(Number(authorNumber))) {
+				avatar.classList.add(`clickable`)
+				avatar.addEventListener(`click`, (event) => showProfileCard(event, connectionsByNumber.get(Number(authorNumber))))
+			}
+
+			messageRow.append(avatar, nameLabel, timestampLabel, document.createElement(`br`), textLabel, buttons)
 		}
 
 		chatLog.append(messageRow)
